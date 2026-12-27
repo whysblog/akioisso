@@ -9,6 +9,8 @@ const mysql = require('mysql2/promise');
 const nodemailer = require('nodemailer');
 
 const PORT = Number(process.env.PORT || 8400);
+const INTERNAL_HTTP_PORT = Number(process.env.INTERNAL_HTTP_PORT || 0);
+const PUBLIC_ORIGIN = (process.env.PUBLIC_ORIGIN || '').replace(/\/+$/, '');
 const DB_HOST = process.env.DB_HOST || 'hoj-mysql';
 const DB_PORT = Number(process.env.DB_PORT || 3306);
 const DB_USER = process.env.DB_USER || 'root';
@@ -55,6 +57,18 @@ const pool = mysql.createPool({
 const sessions = new Map();
 const authCodes = new Map();
 const verifyCodes = new Map(); // key: `${purpose}:${target}` -> { code, exp, sentAt }
+
+// RS256 keypair for OIDC id_token & JWKS
+const OIDC_KID = 'akioi-sso-rs256-1';
+const { publicKey: OIDC_PUB_KEY, privateKey: OIDC_PRIV_KEY } = crypto.generateKeyPairSync('rsa', {
+  modulusLength: 2048,
+  publicKeyEncoding: { type: 'spki', format: 'pem' },
+  privateKeyEncoding: { type: 'pkcs8', format: 'pem' }
+});
+const OIDC_JWK = (() => {
+  const jwk = crypto.createPublicKey(OIDC_PUB_KEY).export({ format: 'jwk' });
+  return { ...jwk, kid: OIDC_KID, use: 'sig', alg: 'RS256' };
+})();
 
 function gen6Code() {
   return String(Math.floor(100000 + Math.random() * 900000));
@@ -180,9 +194,9 @@ function createSessionCookie(res, user) {
   res.cookie('akioi_sso_sid', sid, { httpOnly: true, sameSite: 'lax', maxAge: 24 * 3600 * 1000 });
 }
 
-function issueCodeAndRedirect(res, user, clientId, redirectUri, state) {
+function issueCodeAndRedirect(res, user, clientId, redirectUri, state, nonce = '') {
   const code = randId(20);
-  authCodes.set(code, { uid: user.uuid, clientId, redirectUri, exp: Date.now() + 5 * 60 * 1000 });
+  authCodes.set(code, { uid: user.uuid, clientId, redirectUri, nonce: nonce || '', exp: Date.now() + 5 * 60 * 1000 });
   const sep = redirectUri.includes('?') ? '&' : '?';
   let url = `${redirectUri}${sep}code=${encodeURIComponent(code)}`;
   if (state) url += `&state=${encodeURIComponent(state)}`;
@@ -206,16 +220,25 @@ app.use((req, res, next) => {
 app.get('/logo.png', (req, res) => res.sendFile(__dirname + '/logo.png'));
 app.get('/akioi-sso-client.js', (req, res) => res.sendFile(__dirname + '/akioi-sso-client.js'));
 
+app.get('/jwks', (req, res) => {
+  res.json({ keys: [OIDC_JWK] });
+});
+
 app.get('/.well-known/openid-configuration', (req, res) => {
-  const proto = req.headers['x-forwarded-proto'] || (SSL_CERT ? 'https' : req.protocol);
+  const isHttps = req.socket && req.socket.encrypted;
+  const proto = req.headers['x-forwarded-proto'] || (isHttps ? 'https' : 'http');
   const base = `${proto}://${req.headers.host}`;
+  const pubBase = PUBLIC_ORIGIN || base;
   res.json({
     issuer: base,
-    authorization_endpoint: `${base}/authorize`,
+    authorization_endpoint: `${pubBase}/authorize`,
     token_endpoint: `${base}/token`,
     userinfo_endpoint: `${base}/userinfo`,
-    end_session_endpoint: `${base}/logout`,
+    jwks_uri: `${base}/jwks`,
+    end_session_endpoint: `${pubBase}/logout`,
     response_types_supported: ['code'],
+    subject_types_supported: ['public'],
+    id_token_signing_alg_values_supported: ['RS256'],
     grant_types_supported: ['authorization_code'],
     scopes_supported: ['openid', 'profile', 'email'],
     token_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic']
@@ -266,8 +289,8 @@ th{background:#f8fafc;color:#475569}
 .foot{margin-top:16px;text-align:center;font-size:12px;color:#94a3b8}
 `;
 
-function renderAuthPage({ mode = 'login', clientName = '', clientId = '', redirectUri = '', state = '', error = '', msg = '' }) {
-  const qs = `client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&state=${encodeURIComponent(state)}`;
+function renderAuthPage({ mode = 'login', clientName = '', clientId = '', redirectUri = '', state = '', nonce = '', error = '', msg = '' }) {
+  const qs = `client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&state=${encodeURIComponent(state)}&nonce=${encodeURIComponent(nonce)}`;
   const emailRequired = Boolean(mailTransporter);
   return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Akioi 统一账号中心 (SSO)</title><style>${BASE_CSS}</style></head><body>
@@ -290,6 +313,7 @@ function renderAuthPage({ mode = 'login', clientName = '', clientId = '', redire
     <input type="hidden" name="client_id" value="${esc(clientId)}">
     <input type="hidden" name="redirect_uri" value="${esc(redirectUri)}">
     <input type="hidden" name="state" value="${esc(state)}">
+    <input type="hidden" name="nonce" value="${esc(nonce)}">
     <label>用户名 *</label>
     <input name="username" placeholder="3~20位字母/数字/下划线" required>
     <div class="row2">
@@ -312,6 +336,7 @@ function renderAuthPage({ mode = 'login', clientName = '', clientId = '', redire
     <input type="hidden" name="client_id" value="${esc(clientId)}">
     <input type="hidden" name="redirect_uri" value="${esc(redirectUri)}">
     <input type="hidden" name="state" value="${esc(state)}">
+    <input type="hidden" name="nonce" value="${esc(nonce)}">
     <input type="hidden" id="reset-channel" name="channel" value="${smsEnabled ? 'sms' : 'email'}">
     <div class="sub-tabs">
       ${smsEnabled ? `<div class="sub-tab active" id="tab-sms" onclick="switchReset('sms')">📱 短信验证码</div>` : ''}
@@ -343,6 +368,7 @@ function renderAuthPage({ mode = 'login', clientName = '', clientId = '', redire
     <input type="hidden" name="client_id" value="${esc(clientId)}">
     <input type="hidden" name="redirect_uri" value="${esc(redirectUri)}">
     <input type="hidden" name="state" value="${esc(state)}">
+    <input type="hidden" name="nonce" value="${esc(nonce)}">
     <label>用户名 / 邮箱 / 手机号</label>
     <input name="username" placeholder="请输入 Akioi 账号" required autofocus>
     <label>密码</label>
@@ -451,6 +477,7 @@ app.get('/authorize', async (req, res) => {
     const clientId = String(req.query.client_id || '').trim();
     const redirectUri = String(req.query.redirect_uri || '').trim();
     const state = String(req.query.state || '');
+    const nonce = String(req.query.nonce || '');
     let client = null;
     if (clientId) {
       const [rows] = await pool.query('SELECT * FROM sso_client WHERE client_id = ? AND status = 1 LIMIT 1', [clientId]);
@@ -462,10 +489,10 @@ app.get('/authorize', async (req, res) => {
     }
     const sess = getSession(req);
     if (sess && client && redirectUri) {
-      return issueCodeAndRedirect(res, sess, clientId, redirectUri, state);
+      return issueCodeAndRedirect(res, sess, clientId, redirectUri, state, nonce);
     }
     if (sess && !client) return res.redirect('/');
-    res.send(renderAuthPage({ mode, clientName: client ? client.name : '', clientId, redirectUri, state }));
+    res.send(renderAuthPage({ mode, clientName: client ? client.name : '', clientId, redirectUri, state, nonce }));
   } catch (e) {
     res.status(500).send('SSO Server Error: ' + e.message);
   }
@@ -478,6 +505,7 @@ app.post('/login', async (req, res) => {
     const clientId = String(req.body.client_id || '').trim();
     const redirectUri = String(req.body.redirect_uri || '').trim();
     const state = String(req.body.state || '');
+    const nonce = String(req.body.nonce || '');
 
     const [rows] = await pool.query(
       'SELECT uuid, username, password, status FROM user_info WHERE username = ? OR email = ? OR phone = ? LIMIT 1',
@@ -485,7 +513,7 @@ app.post('/login', async (req, res) => {
     );
     const u = rows[0];
     if (!u || u.status !== 0 || (u.password !== md5(password) && u.password !== password)) {
-      return res.status(401).send(renderAuthPage({ mode: 'login', clientId, redirectUri, state, error: '账号或密码错误' }));
+      return res.status(401).send(renderAuthPage({ mode: 'login', clientId, redirectUri, state, nonce, error: '账号或密码错误' }));
     }
     const fullUser = await loadUserByUid(u.uuid);
     createSessionCookie(res, fullUser);
@@ -493,7 +521,7 @@ app.post('/login', async (req, res) => {
     if (clientId && redirectUri) {
       const [cRows] = await pool.query('SELECT * FROM sso_client WHERE client_id = ? AND status = 1 LIMIT 1', [clientId]);
       if (cRows[0] && isRedirectAllowed(cRows[0], redirectUri)) {
-        return issueCodeAndRedirect(res, fullUser, clientId, redirectUri, state);
+        return issueCodeAndRedirect(res, fullUser, clientId, redirectUri, state, nonce);
       }
     }
     res.redirect('/');
@@ -725,8 +753,22 @@ app.post('/token', async (req, res) => {
     }
     authCodes.delete(code);
     const user = await loadUserByUid(entry.uid);
+    const isHttps = req.socket && req.socket.encrypted;
+    const proto = req.headers['x-forwarded-proto'] || (isHttps ? 'https' : 'http');
+    const issuer = `${proto}://${req.headers.host}`;
     const accessToken = jwt.sign({ sub: user.uuid, username: user.username, roles: user.roles }, JWT_SECRET, { expiresIn: '24h' });
-    res.json({ access_token: accessToken, token_type: 'Bearer', expires_in: 86400, scope: 'openid profile email' });
+    const idPayload = {
+      iss: issuer,
+      sub: user.uuid,
+      aud: clientId,
+      preferred_username: user.username,
+      username: user.username,
+      name: user.realname || user.username,
+      email: user.email || ''
+    };
+    if (entry.nonce) idPayload.nonce = entry.nonce;
+    const idToken = jwt.sign(idPayload, OIDC_PRIV_KEY, { algorithm: 'RS256', keyid: OIDC_KID, expiresIn: '24h' });
+    res.json({ access_token: accessToken, id_token: idToken, token_type: 'Bearer', expires_in: 86400, scope: 'openid profile email' });
   } catch (e) {
     res.status(500).json({ error: 'server_error', error_description: e.message });
   }
@@ -769,4 +811,9 @@ if (SSL_CERT && SSL_KEY && fs.existsSync(SSL_CERT) && fs.existsSync(SSL_KEY)) {
 } else {
   http.createServer(app)
     .listen(PORT, () => console.log(`Akioi SSO (HTTP) listening on :${PORT}`));
+}
+
+if (INTERNAL_HTTP_PORT > 0) {
+  http.createServer(app)
+    .listen(INTERNAL_HTTP_PORT, () => console.log(`Akioi SSO (Internal HTTP) listening on :${INTERNAL_HTTP_PORT}`));
 }
