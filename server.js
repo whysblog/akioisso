@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+if (!globalThis.crypto) globalThis.crypto = crypto.webcrypto;
 const fs = require('fs');
 const http = require('http');
 const https = require('https');
