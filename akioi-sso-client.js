@@ -4,7 +4,7 @@
  */
 (function (global) {
   function AkioiSSO(options) {
-    this.ssoOrigin = (options.ssoOrigin || 'https://fastoj.akioi.top').replace(/\/$/, '');
+    this.ssoOrigin = (options.ssoOrigin || 'https://akioi.top:8400').replace(/\/$/, '');
     this.clientId = options.clientId;
     this.clientSecret = options.clientSecret || '';
     this.redirectUri = options.redirectUri || (window.location.origin + window.location.pathname);
@@ -28,7 +28,7 @@
   AkioiSSO.prototype.login = function (state) {
     var s = state || Math.random().toString(36).slice(2, 10);
     sessionStorage.setItem('akioi_sso_state', s);
-    var url = this.ssoOrigin + '/sso/login'
+    var url = this.ssoOrigin + '/authorize'
       + '?client_id=' + encodeURIComponent(this.clientId)
       + '&redirect_uri=' + encodeURIComponent(this.redirectUri)
       + '&state=' + encodeURIComponent(s);
@@ -42,7 +42,7 @@
     var code = params.get('code');
     if (!code) return Promise.resolve(null);
 
-    return fetch(this.ssoOrigin + '/api/oauth/token', {
+    return fetch(this.ssoOrigin + '/token', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -68,7 +68,7 @@
   AkioiSSO.prototype.getUserInfo = function () {
     var token = this.getToken();
     if (!token) return Promise.resolve(null);
-    return fetch(this.ssoOrigin + '/api/oauth/userinfo', {
+    return fetch(this.ssoOrigin + '/userinfo', {
       headers: { 'Authorization': 'Bearer ' + token }
     }).then(function (r) { return r.json(); }).then(function (u) {
       if (u && u.sub) return u;
