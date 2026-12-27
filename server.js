@@ -581,7 +581,7 @@ function b64urlToBuf(s) {
 function bufToB64url(buf) {
   var bytes = new Uint8Array(buf), s = '';
   for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
-  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return btoa(s).split('+').join('-').split('/').join('_').replace(/=+$/, '');
 }
 async function webauthnLogin() {
   if (!window.PublicKeyCredential) return showMsg('当前浏览器不支持 WebAuthn 安全密钥', false);
@@ -744,7 +744,7 @@ function b64urlToBuf(s) {
 function bufToB64url(buf) {
   var bytes = new Uint8Array(buf), s = '';
   for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
-  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return btoa(s).split('+').join('-').split('/').join('_').replace(/=+$/, '');
 }
 function waAlert(text, ok) {
   var el = document.getElementById('wa-msg');
