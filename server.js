@@ -7,6 +7,12 @@ const cookieParser = require('cookie-parser');
 const jwt = require('jsonwebtoken');
 const mysql = require('mysql2/promise');
 const nodemailer = require('nodemailer');
+const {
+  generateRegistrationOptions,
+  verifyRegistrationResponse,
+  generateAuthenticationOptions,
+  verifyAuthenticationResponse
+} = require('@simplewebauthn/server');
 
 const PORT = Number(process.env.PORT || 8400);
 const INTERNAL_HTTP_PORT = Number(process.env.INTERNAL_HTTP_PORT || 0);
@@ -58,6 +64,13 @@ const pool = mysql.createPool({
 const sessions = new Map();
 const authCodes = new Map();
 const verifyCodes = new Map(); // key: `${purpose}:${target}` -> { code, exp, sentAt }
+const webauthnChallenges = new Map(); // key: challengeId -> { challenge, uid, exp }
+
+function getWebAuthnRp(req) {
+  const origin = PUBLIC_ORIGIN || `${(req.socket && req.socket.encrypted) || req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http'}://${req.headers.host}`;
+  const u = new URL(origin);
+  return { rpName: 'Akioi 统一账号中心', rpID: u.hostname, origin: u.origin };
+}
 
 // RS256 keypair for OIDC id_token & JWKS
 const OIDC_KID = 'akioi-sso-rs256-1';
@@ -219,6 +232,20 @@ pool.query(`
     gmt_create DATETIME DEFAULT CURRENT_TIMESTAMP
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
 `).catch(e => console.error('Init sso_oj_bind failed:', e.message));
+
+pool.query(`
+  CREATE TABLE IF NOT EXISTS sso_webauthn_cred (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    uid VARCHAR(64) NOT NULL,
+    credential_id VARCHAR(255) NOT NULL UNIQUE,
+    public_key TEXT NOT NULL,
+    counter BIGINT NOT NULL DEFAULT 0,
+    transports VARCHAR(255) DEFAULT '',
+    device_name VARCHAR(128) DEFAULT '安全密钥',
+    gmt_create DATETIME DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_uid (uid)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+`).catch(e => console.error('Init sso_webauthn_cred failed:', e.message));
 
 async function getNextcloudBind(uid) {
   const [rows] = await pool.query('SELECT nc_username FROM sso_nextcloud_bind WHERE uid = ? LIMIT 1', [uid]);
@@ -533,14 +560,76 @@ function renderAuthPage({ mode = 'login', clientName = '', clientId = '', redire
     <input type="hidden" name="state" value="${esc(state)}">
     <input type="hidden" name="nonce" value="${esc(nonce)}">
     <label>用户名 / 邮箱 / 手机号</label>
-    <input name="username" placeholder="请输入 Akioi 账号" required autofocus>
+    <input id="login-username" name="username" placeholder="请输入 Akioi 账号" required autofocus>
     <label>密码</label>
     <input name="password" type="password" placeholder="请输入密码" required>
     <button type="submit">登录并授权</button>
+    <div style="text-align:center;color:#94a3b8;font-size:12px;margin:12px 0">— 或使用安全密钥登录 —</div>
+    <button type="button" class="btn sec" id="btn-webauthn-login" onclick="webauthnLogin()">🔑 使用安全密钥 / Passkey 登录</button>
   </form>`}
   <div class="foot">Akioi Unified Identity · Standard OAuth2 / OIDC</div>
 </div>
 <script>
+function b64urlToBuf(s) {
+  s = s.replace(/-/g, '+').replace(/_/g, '/');
+  while (s.length % 4) s += '=';
+  var bin = atob(s), buf = new Uint8Array(bin.length);
+  for (var i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
+  return buf.buffer;
+}
+function bufToB64url(buf) {
+  var bytes = new Uint8Array(buf), s = '';
+  for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+async function webauthnLogin() {
+  if (!window.PublicKeyCredential) return showMsg('当前浏览器不支持 WebAuthn 安全密钥', false);
+  var btn = document.getElementById('btn-webauthn-login');
+  btn.disabled = true; btn.textContent = '请在设备或密钥上验证...';
+  try {
+    var uname = (document.getElementById('login-username').value || '').trim();
+    var r1 = await fetch('/api/webauthn/login/options', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: uname })
+    });
+    var d1 = await r1.json();
+    if (!r1.ok || d1.error) throw new Error(d1.error || '获取验证参数失败');
+    var opts = d1.options;
+    opts.challenge = b64urlToBuf(opts.challenge);
+    if (opts.allowCredentials) {
+      opts.allowCredentials = opts.allowCredentials.map(function(c) { return Object.assign({}, c, { id: b64urlToBuf(c.id) }); });
+    }
+    var cred = await navigator.credentials.get({ publicKey: opts });
+    var payload = {
+      challengeId: d1.challengeId,
+      client_id: ${JSON.stringify(clientId)},
+      redirect_uri: ${JSON.stringify(redirectUri)},
+      state: ${JSON.stringify(state)},
+      nonce: ${JSON.stringify(nonce)},
+      response: {
+        id: cred.id,
+        rawId: bufToB64url(cred.rawId),
+        type: cred.type,
+        response: {
+          authenticatorData: bufToB64url(cred.response.authenticatorData),
+          clientDataJSON: bufToB64url(cred.response.clientDataJSON),
+          signature: bufToB64url(cred.response.signature),
+          userHandle: cred.response.userHandle ? bufToB64url(cred.response.userHandle) : null
+        }
+      }
+    };
+    var r2 = await fetch('/api/webauthn/login/verify', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    var d2 = await r2.json();
+    if (!r2.ok || d2.error) throw new Error(d2.error || '安全密钥验证失败');
+    window.location.href = d2.redirectUrl || '/';
+  } catch (e) {
+    showMsg(e.message || '安全密钥登录已取消', false);
+    btn.disabled = false; btn.textContent = '🔑 使用安全密钥 / Passkey 登录';
+  }
+}
 function showMsg(text, ok) {
   var el = document.getElementById('js-alert');
   el.className = 'alert ' + (ok ? 'ok' : 'err');
@@ -588,7 +677,7 @@ async function sendCode(type, purpose, inputId, btn) {
 </script></body></html>`;
 }
 
-function renderPortalPage(user, { msg = '', error = '', ncBind = '', ojBind = '' } = {}) {
+function renderPortalPage(user, { msg = '', error = '', ncBind = '', ojBind = '', webauthnCreds = [] } = {}) {
   const isRoot = (user.roles || []).includes('root');
   return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Akioi 账号中心</title><style>${BASE_CSS}</style></head><body>
@@ -626,6 +715,13 @@ function renderPortalPage(user, { msg = '', error = '', ncBind = '', ojBind = ''
       <form method="POST" action="/unbind-nextcloud" style="margin:0"><button type="submit" class="btn sm danger">解除绑定</button></form>` : '<span>☁️ Akioi 云盘：尚未绑定（首次从网盘点击 SSO 登录时自动弹出绑定页）</span>'}
     </div>
   </div>
+  <h3 style="margin:20px 0 10px;font-size:15px">安全密钥 / Passkey 登录（WebAuthn）</h3>
+  <div id="wa-msg" style="display:none"></div>
+  <div style="display:flex;gap:8px;max-width:460px;margin-bottom:10px">
+    <input id="wa-name" placeholder="密钥备注名（如：我的电脑 / YubiKey）" style="margin-bottom:0">
+    <button type="button" class="btn sm" id="btn-wa-add" onclick="registerWebAuthn()" style="white-space:nowrap">➕ 添加安全密钥</button>
+  </div>
+  ${webauthnCreds.length ? `<table style="max-width:600px;margin-bottom:14px"><thead><tr><th>备注名</th><th>添加时间</th><th>操作</th></tr></thead><tbody>${webauthnCreds.map(c => `<tr><td>🔑 ${esc(c.device_name || '安全密钥')}</td><td>${esc(String(c.gmt_create).slice(0, 19))}</td><td><form method="POST" action="/api/webauthn/delete" style="margin:0"><input type="hidden" name="id" value="${esc(c.id)}"><button class="btn sm danger" type="submit">删除</button></form></td></tr>`).join('')}</tbody></table>` : '<div style="font-size:13px;color:#64748b;margin-bottom:14px">暂未绑定安全密钥，点击上方按钮即可绑定 Windows Hello / Touch ID / 硬件安全密钥。</div>'}
   <h3 style="margin:20px 0 10px;font-size:15px">修改登录密码</h3>
   <form method="POST" action="/change-password" style="max-width:460px">
     <div class="row2">
@@ -635,7 +731,65 @@ function renderPortalPage(user, { msg = '', error = '', ncBind = '', ojBind = ''
     <button type="submit" class="btn sm">保存新密码</button>
   </form>
   <div class="foot">OIDC Discovery: <code>/.well-known/openid-configuration</code></div>
-</div></body></html>`;
+</div>
+<script>
+function b64urlToBuf(s) {
+  s = s.replace(/-/g, '+').replace(/_/g, '/');
+  while (s.length % 4) s += '=';
+  var bin = atob(s), buf = new Uint8Array(bin.length);
+  for (var i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
+  return buf.buffer;
+}
+function bufToB64url(buf) {
+  var bytes = new Uint8Array(buf), s = '';
+  for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function waAlert(text, ok) {
+  var el = document.getElementById('wa-msg');
+  el.className = 'alert ' + (ok ? 'ok' : 'err');
+  el.textContent = text; el.style.display = 'block';
+}
+async function registerWebAuthn() {
+  if (!window.PublicKeyCredential) return waAlert('当前浏览器不支持 WebAuthn 安全密钥', false);
+  var btn = document.getElementById('btn-wa-add');
+  var name = (document.getElementById('wa-name').value || '').trim() || '安全密钥';
+  btn.disabled = true; btn.textContent = '请在设备上验证...';
+  try {
+    var r1 = await fetch('/api/webauthn/register/options', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    var d1 = await r1.json();
+    if (!r1.ok || d1.error) throw new Error(d1.error || '获取注册参数失败');
+    var opts = d1.options;
+    opts.challenge = b64urlToBuf(opts.challenge);
+    opts.user.id = b64urlToBuf(opts.user.id);
+    if (opts.excludeCredentials) {
+      opts.excludeCredentials = opts.excludeCredentials.map(function(c) { return Object.assign({}, c, { id: b64urlToBuf(c.id) }); });
+    }
+    var cred = await navigator.credentials.create({ publicKey: opts });
+    var payload = {
+      challengeId: d1.challengeId,
+      deviceName: name,
+      response: {
+        id: cred.id,
+        rawId: bufToB64url(cred.rawId),
+        type: cred.type,
+        response: {
+          attestationObject: bufToB64url(cred.response.attestationObject),
+          clientDataJSON: bufToB64url(cred.response.clientDataJSON),
+          transports: cred.response.getTransports ? cred.response.getTransports() : []
+        }
+      }
+    };
+    var r2 = await fetch('/api/webauthn/register/verify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    var d2 = await r2.json();
+    if (!r2.ok || d2.error) throw new Error(d2.error || '绑定失败');
+    window.location.href = '/?msg=' + encodeURIComponent('安全密钥「' + name + '」绑定成功');
+  } catch (e) {
+    waAlert(e.message || '已取消绑定', false);
+    btn.disabled = false; btn.textContent = '➕ 添加安全密钥';
+  }
+}
+</script></body></html>`;
 }
 
 app.get('/', async (req, res) => {
@@ -643,7 +797,8 @@ app.get('/', async (req, res) => {
   if (user) {
     const ncBind = await getNextcloudBind(user.uuid).catch(() => null);
     const ojBind = await getOjBind(user.uuid).catch(() => null);
-    return res.send(renderPortalPage(user, { msg: req.query.msg, error: req.query.error, ncBind: ncBind || '', ojBind: ojBind || '' }));
+    const [webauthnCreds] = await pool.query('SELECT id, device_name, gmt_create FROM sso_webauthn_cred WHERE uid = ? ORDER BY gmt_create DESC', [user.uuid]).catch(() => [[]]);
+    return res.send(renderPortalPage(user, { msg: req.query.msg, error: req.query.error, ncBind: ncBind || '', ojBind: ojBind || '', webauthnCreds }));
   }
   const mode = ['register', 'reset'].includes(req.query.mode) ? req.query.mode : 'login';
   res.send(renderAuthPage({ mode, msg: req.query.msg, error: req.query.error }));
@@ -705,6 +860,154 @@ app.post('/login', async (req, res) => {
     res.redirect('/');
   } catch (e) {
     res.status(500).send('Login Error: ' + e.message);
+  }
+});
+
+app.post('/api/webauthn/register/options', async (req, res) => {
+  try {
+    const sess = getSession(req);
+    if (!sess) return res.status(401).json({ error: '请先登录' });
+    const { rpName, rpID } = getWebAuthnRp(req);
+    const [existing] = await pool.query('SELECT credential_id, transports FROM sso_webauthn_cred WHERE uid = ?', [sess.uuid]);
+    const options = await generateRegistrationOptions({
+      rpName,
+      rpID,
+      userID: new Uint8Array(Buffer.from(String(sess.uuid), 'utf8')),
+      userName: sess.username,
+      userDisplayName: sess.realname || sess.username,
+      attestationType: 'none',
+      excludeCredentials: existing.map(c => ({
+        id: c.credential_id,
+        transports: c.transports ? c.transports.split(',').filter(Boolean) : undefined
+      })),
+      authenticatorSelection: {
+        residentKey: 'preferred',
+        userVerification: 'preferred'
+      }
+    });
+    const challengeId = randId(16);
+    webauthnChallenges.set(challengeId, { challenge: options.challenge, uid: sess.uuid, exp: Date.now() + 5 * 60 * 1000 });
+    res.json({ challengeId, options });
+  } catch (e) {
+    res.status(500).json({ error: '生成注册参数失败：' + e.message });
+  }
+});
+
+app.post('/api/webauthn/register/verify', async (req, res) => {
+  try {
+    const sess = getSession(req);
+    if (!sess) return res.status(401).json({ error: '请先登录' });
+    const { challengeId, deviceName, response } = req.body || {};
+    const entry = webauthnChallenges.get(challengeId);
+    if (!entry || entry.exp < Date.now() || entry.uid !== sess.uuid) {
+      return res.status(400).json({ error: '验证已过期，请重试' });
+    }
+    webauthnChallenges.delete(challengeId);
+    const { rpID, origin } = getWebAuthnRp(req);
+    const verification = await verifyRegistrationResponse({
+      response,
+      expectedChallenge: entry.challenge,
+      expectedOrigin: origin,
+      expectedRPID: rpID,
+      requireUserVerification: false
+    });
+    if (!verification.verified || !verification.registrationInfo) {
+      return res.status(400).json({ error: '安全密钥校验未通过' });
+    }
+    const { credentialID, credentialPublicKey, counter } = verification.registrationInfo;
+    const credIdStr = typeof credentialID === 'string' ? credentialID : Buffer.from(credentialID).toString('base64url');
+    const pubKeyB64 = Buffer.from(credentialPublicKey).toString('base64');
+    const transports = Array.isArray(response && response.response && response.response.transports)
+      ? response.response.transports.join(',') : '';
+    await pool.query(
+      'INSERT INTO sso_webauthn_cred (uid, credential_id, public_key, counter, transports, device_name) VALUES (?, ?, ?, ?, ?, ?)',
+      [sess.uuid, credIdStr, pubKeyB64, counter || 0, transports, String(deviceName || '安全密钥').slice(0, 64)]
+    );
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: '绑定验证失败：' + e.message });
+  }
+});
+
+app.post('/api/webauthn/delete', async (req, res) => {
+  const sess = getSession(req);
+  if (!sess) return res.redirect('/');
+  await pool.query('DELETE FROM sso_webauthn_cred WHERE id = ? AND uid = ?', [Number(req.body.id || 0), sess.uuid]);
+  res.redirect('/?msg=' + encodeURIComponent('已删除安全密钥'));
+});
+
+app.post('/api/webauthn/login/options', async (req, res) => {
+  try {
+    const { rpID } = getWebAuthnRp(req);
+    const account = String((req.body && req.body.username) || '').trim();
+    let allowCredentials = [];
+    if (account) {
+      const [uRows] = await pool.query(
+        'SELECT uuid FROM user_info WHERE username = ? OR email = ? OR phone = ? LIMIT 1',
+        [account, account, account]
+      );
+      if (uRows[0]) {
+        const [creds] = await pool.query('SELECT credential_id, transports FROM sso_webauthn_cred WHERE uid = ?', [uRows[0].uuid]);
+        if (!creds.length) return res.status(400).json({ error: '该账号尚未绑定安全密钥' });
+        allowCredentials = creds.map(c => ({
+          id: c.credential_id,
+          transports: c.transports ? c.transports.split(',').filter(Boolean) : undefined
+        }));
+      }
+    }
+    const options = await generateAuthenticationOptions({
+      rpID,
+      allowCredentials,
+      userVerification: 'preferred'
+    });
+    const challengeId = randId(16);
+    webauthnChallenges.set(challengeId, { challenge: options.challenge, exp: Date.now() + 5 * 60 * 1000 });
+    res.json({ challengeId, options });
+  } catch (e) {
+    res.status(500).json({ error: '获取安全密钥登录参数失败：' + e.message });
+  }
+});
+
+app.post('/api/webauthn/login/verify', async (req, res) => {
+  try {
+    const { challengeId, response, client_id: clientId, redirect_uri: redirectUri, state, nonce } = req.body || {};
+    const entry = webauthnChallenges.get(challengeId);
+    if (!entry || entry.exp < Date.now()) {
+      return res.status(400).json({ error: '登录验证已过期，请重试' });
+    }
+    webauthnChallenges.delete(challengeId);
+    const credId = String((response && response.id) || '');
+    const [rows] = await pool.query('SELECT * FROM sso_webauthn_cred WHERE credential_id = ? LIMIT 1', [credId]);
+    if (!rows[0]) return res.status(401).json({ error: '未找到对应的安全密钥记录' });
+    const credRow = rows[0];
+    const { rpID, origin } = getWebAuthnRp(req);
+    const verification = await verifyAuthenticationResponse({
+      response,
+      expectedChallenge: entry.challenge,
+      expectedOrigin: origin,
+      expectedRPID: rpID,
+      requireUserVerification: false,
+      authenticator: {
+        credentialID: credRow.credential_id,
+        credentialPublicKey: new Uint8Array(Buffer.from(credRow.public_key, 'base64')),
+        counter: Number(credRow.counter || 0),
+        transports: credRow.transports ? credRow.transports.split(',').filter(Boolean) : undefined
+      }
+    });
+    if (!verification.verified) return res.status(401).json({ error: '安全密钥验证失败' });
+    await pool.query('UPDATE sso_webauthn_cred SET counter = ? WHERE id = ?', [verification.authenticationInfo.newCounter, credRow.id]);
+
+    const fullUser = await loadUserByUid(credRow.uid);
+    if (!fullUser || fullUser.status !== 0) return res.status(403).json({ error: '账号已被禁用' });
+    createSessionCookie(res, fullUser);
+
+    if (clientId && redirectUri) {
+      const qs = `client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&state=${encodeURIComponent(state || '')}&nonce=${encodeURIComponent(nonce || '')}`;
+      return res.json({ ok: true, redirectUrl: `/authorize?${qs}` });
+    }
+    res.json({ ok: true, redirectUrl: '/' });
+  } catch (e) {
+    res.status(400).json({ error: '安全密钥登录失败：' + e.message });
   }
 });
 
