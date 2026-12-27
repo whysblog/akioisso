@@ -11,6 +11,7 @@ const nodemailer = require('nodemailer');
 const PORT = Number(process.env.PORT || 8400);
 const INTERNAL_HTTP_PORT = Number(process.env.INTERNAL_HTTP_PORT || 0);
 const PUBLIC_ORIGIN = (process.env.PUBLIC_ORIGIN || '').replace(/\/+$/, '');
+const NEXTCLOUD_INTERNAL_URL = (process.env.NEXTCLOUD_INTERNAL_URL || 'https://192.168.0.10').replace(/\/+$/, '');
 const DB_HOST = process.env.DB_HOST || 'hoj-mysql';
 const DB_PORT = Number(process.env.DB_PORT || 3306);
 const DB_USER = process.env.DB_USER || 'root';
@@ -194,13 +195,117 @@ function createSessionCookie(res, user) {
   res.cookie('akioi_sso_sid', sid, { httpOnly: true, sameSite: 'lax', maxAge: 24 * 3600 * 1000 });
 }
 
-function issueCodeAndRedirect(res, user, clientId, redirectUri, state, nonce = '') {
+function issueCodeAndRedirect(res, user, clientId, redirectUri, state, nonce = '', ncUsername = '') {
   const code = randId(20);
-  authCodes.set(code, { uid: user.uuid, clientId, redirectUri, nonce: nonce || '', exp: Date.now() + 5 * 60 * 1000 });
+  authCodes.set(code, { uid: user.uuid, clientId, redirectUri, nonce: nonce || '', ncUsername: ncUsername || '', exp: Date.now() + 5 * 60 * 1000 });
   const sep = redirectUri.includes('?') ? '&' : '?';
   let url = `${redirectUri}${sep}code=${encodeURIComponent(code)}`;
   if (state) url += `&state=${encodeURIComponent(state)}`;
   return res.redirect(302, url);
+}
+
+pool.query(`
+  CREATE TABLE IF NOT EXISTS sso_nextcloud_bind (
+    uid VARCHAR(64) PRIMARY KEY,
+    nc_username VARCHAR(128) NOT NULL UNIQUE,
+    gmt_create DATETIME DEFAULT CURRENT_TIMESTAMP
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+`).catch(e => console.error('Init sso_nextcloud_bind failed:', e.message));
+
+async function getNextcloudBind(uid) {
+  const [rows] = await pool.query('SELECT nc_username FROM sso_nextcloud_bind WHERE uid = ? LIMIT 1', [uid]);
+  return rows[0] ? rows[0].nc_username : null;
+}
+
+function verifyNextcloudCredentials(ncUser, ncPass) {
+  return new Promise((resolve) => {
+    try {
+      const u = new URL(`${NEXTCLOUD_INTERNAL_URL}/ocs/v2.php/cloud/user?format=json`);
+      const lib = u.protocol === 'https:' ? https : http;
+      const auth = Buffer.from(`${ncUser}:${ncPass}`).toString('base64');
+      const req = lib.request({
+        hostname: u.hostname,
+        port: u.port || (u.protocol === 'https:' ? 443 : 80),
+        path: u.pathname + u.search,
+        method: 'GET',
+        rejectUnauthorized: false,
+        timeout: 8000,
+        headers: {
+          'Authorization': `Basic ${auth}`,
+          'OCS-APIRequest': 'true',
+          'Accept': 'application/json'
+        }
+      }, (resp) => {
+        let raw = '';
+        resp.on('data', c => { raw += c; });
+        resp.on('end', () => {
+          if (resp.statusCode === 200) {
+            try {
+              const data = JSON.parse(raw);
+              if (data && data.ocs && data.ocs.meta && data.ocs.meta.status === 'ok' && data.ocs.data && data.ocs.data.id) {
+                return resolve({ ok: true, id: data.ocs.data.id });
+              }
+            } catch (_) {}
+          }
+          resolve({ ok: false, error: '网盘用户名或密码错误' });
+        });
+      });
+      req.on('error', (e) => resolve({ ok: false, error: '无法连接网盘验证服务：' + e.message }));
+      req.on('timeout', () => { req.destroy(); resolve({ ok: false, error: '连接网盘验证超时' }); });
+      req.end();
+    } catch (e) {
+      resolve({ ok: false, error: e.message });
+    }
+  });
+}
+
+function renderBindNextcloudPage({ user, clientId = '', redirectUri = '', state = '', nonce = '', error = '' }) {
+  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>绑定 Akioi 云盘账号</title><style>${BASE_CSS}</style></head><body>
+<div class="card">
+  <div class="brand">
+    <img src="/logo.png" alt="Akioi">
+    <h2>绑定 Akioi 云盘账号</h2>
+    <p>当前 Akioi 账号：<b>${esc(user.realname || user.username)}</b> (@${esc(user.username)})</p>
+  </div>
+  ${error ? `<div class="alert err">${esc(error)}</div>` : ''}
+  <div style="font-size:13px;color:#475569;margin-bottom:14px;line-height:1.6">
+    首次通过 Akioi 统一账号登录云盘，请先绑定你已有的网盘账号（或一键开通新网盘账号）：
+  </div>
+  <form method="POST" action="/bind-nextcloud">
+    <input type="hidden" name="action" value="bind">
+    <input type="hidden" name="client_id" value="${esc(clientId)}">
+    <input type="hidden" name="redirect_uri" value="${esc(redirectUri)}">
+    <input type="hidden" name="state" value="${esc(state)}">
+    <input type="hidden" name="nonce" value="${esc(nonce)}">
+    <label>已有网盘用户名 *</label>
+    <input name="nc_username" placeholder="请输入原 Nextcloud 用户名" required autofocus>
+    <label>已有网盘密码 *</label>
+    <input name="nc_password" type="password" placeholder="请输入原 Nextcloud 密码（仅用于验证归属）" required>
+    <button type="submit">验证并绑定已有网盘账号</button>
+  </form>
+  <div style="text-align:center;color:#94a3b8;font-size:12px;margin:14px 0">— 或者 —</div>
+  <form method="POST" action="/bind-nextcloud">
+    <input type="hidden" name="action" value="create">
+    <input type="hidden" name="client_id" value="${esc(clientId)}">
+    <input type="hidden" name="redirect_uri" value="${esc(redirectUri)}">
+    <input type="hidden" name="state" value="${esc(state)}">
+    <input type="hidden" name="nonce" value="${esc(nonce)}">
+    <button type="submit" class="btn sec">没有旧网盘账号，直接开通新网盘</button>
+  </form>
+  <div class="foot">绑定后下次登录将自动直达云盘，可在账号中心随时解绑</div>
+</div></body></html>`;
+}
+
+async function authorizeOrBind(res, user, clientId, redirectUri, state, nonce = '') {
+  if (clientId === 'nextcloud') {
+    const boundNcUser = await getNextcloudBind(user.uuid);
+    if (!boundNcUser) {
+      return res.send(renderBindNextcloudPage({ user, clientId, redirectUri, state, nonce }));
+    }
+    return issueCodeAndRedirect(res, user, clientId, redirectUri, state, nonce, boundNcUser);
+  }
+  return issueCodeAndRedirect(res, user, clientId, redirectUri, state, nonce);
 }
 
 const app = express();
@@ -425,7 +530,7 @@ async function sendCode(type, purpose, inputId, btn) {
 </script></body></html>`;
 }
 
-function renderPortalPage(user, { msg = '', error = '' } = {}) {
+function renderPortalPage(user, { msg = '', error = '', ncBind = '' } = {}) {
   const isRoot = (user.roles || []).includes('root');
   return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Akioi 账号中心</title><style>${BASE_CSS}</style></head><body>
@@ -452,6 +557,11 @@ function renderPortalPage(user, { msg = '', error = '' } = {}) {
     <a class="app-tile" href="https://fastoj.akioi.top/excalidraw/" target="_blank"><b>🎨 Akioi 在线画板</b><span>支持云端保存与离线 PWA 的手绘白板</span></a>
     <a class="app-tile" href="https://fastdownload.akioi.top" target="_blank"><b>☁️ Akioi 云盘</b><span>课件与软件资源下载</span></a>
   </div>
+  <h3 style="margin:20px 0 10px;font-size:15px">已绑定网盘账号</h3>
+  <div style="display:flex;align-items:center;gap:12px;margin-bottom:14px;font-size:13px;color:#475569">
+    ${ncBind ? `<span>当前已绑定 Nextcloud 账号：<b>${esc(ncBind)}</b></span>
+    <form method="POST" action="/unbind-nextcloud" style="margin:0"><button type="submit" class="btn sm danger">解除绑定</button></form>` : '<span>尚未绑定网盘账号（首次从网盘点击 SSO 登录时将自动弹出绑定页）</span>'}
+  </div>
   <h3 style="margin:20px 0 10px;font-size:15px">修改登录密码</h3>
   <form method="POST" action="/change-password" style="max-width:460px">
     <div class="row2">
@@ -464,9 +574,12 @@ function renderPortalPage(user, { msg = '', error = '' } = {}) {
 </div></body></html>`;
 }
 
-app.get('/', (req, res) => {
+app.get('/', async (req, res) => {
   const user = getSession(req);
-  if (user) return res.send(renderPortalPage(user, { msg: req.query.msg, error: req.query.error }));
+  if (user) {
+    const ncBind = await getNextcloudBind(user.uuid).catch(() => null);
+    return res.send(renderPortalPage(user, { msg: req.query.msg, error: req.query.error, ncBind: ncBind || '' }));
+  }
   const mode = ['register', 'reset'].includes(req.query.mode) ? req.query.mode : 'login';
   res.send(renderAuthPage({ mode, msg: req.query.msg, error: req.query.error }));
 });
@@ -489,7 +602,7 @@ app.get('/authorize', async (req, res) => {
     }
     const sess = getSession(req);
     if (sess && client && redirectUri) {
-      return issueCodeAndRedirect(res, sess, clientId, redirectUri, state, nonce);
+      return await authorizeOrBind(res, sess, clientId, redirectUri, state, nonce);
     }
     if (sess && !client) return res.redirect('/');
     res.send(renderAuthPage({ mode, clientName: client ? client.name : '', clientId, redirectUri, state, nonce }));
@@ -521,7 +634,7 @@ app.post('/login', async (req, res) => {
     if (clientId && redirectUri) {
       const [cRows] = await pool.query('SELECT * FROM sso_client WHERE client_id = ? AND status = 1 LIMIT 1', [clientId]);
       if (cRows[0] && isRedirectAllowed(cRows[0], redirectUri)) {
-        return issueCodeAndRedirect(res, fullUser, clientId, redirectUri, state, nonce);
+        return await authorizeOrBind(res, fullUser, clientId, redirectUri, state, nonce);
       }
     }
     res.redirect('/');
@@ -657,13 +770,68 @@ app.post('/register', async (req, res) => {
     if (clientId && redirectUri) {
       const [cRows] = await pool.query('SELECT * FROM sso_client WHERE client_id = ? AND status = 1 LIMIT 1', [clientId]);
       if (cRows[0] && isRedirectAllowed(cRows[0], redirectUri)) {
-        return issueCodeAndRedirect(res, fullUser, clientId, redirectUri, state);
+        return await authorizeOrBind(res, fullUser, clientId, redirectUri, state, String(req.body.nonce || ''));
       }
     }
     res.redirect('/?msg=' + encodeURIComponent('注册成功，已自动登录 Akioi 账号中心'));
   } catch (e) {
     res.status(500).send('Register Error: ' + e.message);
   }
+});
+
+app.post('/bind-nextcloud', async (req, res) => {
+  try {
+    const sess = getSession(req);
+    if (!sess) return res.redirect('/');
+    const action = req.body.action === 'create' ? 'create' : 'bind';
+    const clientId = String(req.body.client_id || 'nextcloud').trim();
+    const redirectUri = String(req.body.redirect_uri || '').trim();
+    const state = String(req.body.state || '');
+    const nonce = String(req.body.nonce || '');
+
+    let targetNcUser = '';
+    if (action === 'bind') {
+      const ncUser = String(req.body.nc_username || '').trim();
+      const ncPass = String(req.body.nc_password || '');
+      if (!ncUser || !ncPass) {
+        return res.status(400).send(renderBindNextcloudPage({ user: sess, clientId, redirectUri, state, nonce, error: '请输入网盘用户名和密码' }));
+      }
+      const check = await verifyNextcloudCredentials(ncUser, ncPass);
+      if (!check.ok) {
+        return res.status(401).send(renderBindNextcloudPage({ user: sess, clientId, redirectUri, state, nonce, error: check.error }));
+      }
+      targetNcUser = check.id;
+    } else {
+      targetNcUser = `akioi_${sess.username}`;
+    }
+
+    const [conflict] = await pool.query('SELECT uid FROM sso_nextcloud_bind WHERE nc_username = ? AND uid != ? LIMIT 1', [targetNcUser, sess.uuid]);
+    if (conflict.length) {
+      return res.status(409).send(renderBindNextcloudPage({ user: sess, clientId, redirectUri, state, nonce, error: `网盘账号「${targetNcUser}」已被其他 Akioi 账号绑定` }));
+    }
+
+    await pool.query(
+      'INSERT INTO sso_nextcloud_bind (uid, nc_username) VALUES (?, ?) ON DUPLICATE KEY UPDATE nc_username = VALUES(nc_username)',
+      [sess.uuid, targetNcUser]
+    );
+
+    if (clientId && redirectUri) {
+      const [cRows] = await pool.query('SELECT * FROM sso_client WHERE client_id = ? AND status = 1 LIMIT 1', [clientId]);
+      if (cRows[0] && isRedirectAllowed(cRows[0], redirectUri)) {
+        return issueCodeAndRedirect(res, sess, clientId, redirectUri, state, nonce, targetNcUser);
+      }
+    }
+    res.redirect('/?msg=' + encodeURIComponent(`已成功绑定网盘账号：${targetNcUser}`));
+  } catch (e) {
+    res.status(500).send('Bind Nextcloud Error: ' + e.message);
+  }
+});
+
+app.post('/unbind-nextcloud', async (req, res) => {
+  const sess = getSession(req);
+  if (!sess) return res.redirect('/');
+  await pool.query('DELETE FROM sso_nextcloud_bind WHERE uid = ?', [sess.uuid]);
+  res.redirect('/?msg=' + encodeURIComponent('已解除网盘账号绑定'));
 });
 
 app.post('/change-password', async (req, res) => {
@@ -756,14 +924,15 @@ app.post('/token', async (req, res) => {
     const isHttps = req.socket && req.socket.encrypted;
     const proto = req.headers['x-forwarded-proto'] || (isHttps ? 'https' : 'http');
     const issuer = `${proto}://${req.headers.host}`;
-    const accessToken = jwt.sign({ sub: user.uuid, username: user.username, roles: user.roles }, JWT_SECRET, { expiresIn: '24h' });
+    const mappedUsername = entry.ncUsername || user.username;
+    const accessToken = jwt.sign({ sub: user.uuid, username: mappedUsername, roles: user.roles }, JWT_SECRET, { expiresIn: '24h' });
     const idPayload = {
       iss: issuer,
-      sub: user.uuid,
+      sub: entry.ncUsername ? `nc:${entry.ncUsername}` : user.uuid,
       aud: clientId,
-      preferred_username: user.username,
-      username: user.username,
-      name: user.realname || user.username,
+      preferred_username: mappedUsername,
+      username: mappedUsername,
+      name: user.realname || mappedUsername,
       email: user.email || ''
     };
     if (entry.nonce) idPayload.nonce = entry.nonce;
@@ -782,11 +951,12 @@ app.get('/userinfo', async (req, res) => {
     const payload = jwt.verify(token, JWT_SECRET);
     const u = await loadUserByUid(payload.sub);
     if (!u) return res.status(404).json({ error: 'user_not_found' });
+    const mappedUsername = payload.username || u.username;
     res.json({
-      sub: u.uuid,
-      preferred_username: u.username,
-      username: u.username,
-      name: u.realname || u.username,
+      sub: mappedUsername !== u.username ? `nc:${mappedUsername}` : u.uuid,
+      preferred_username: mappedUsername,
+      username: mappedUsername,
+      name: u.realname || mappedUsername,
       nickname: u.nickname || '',
       email: u.email || '',
       phone: u.phone || '',
