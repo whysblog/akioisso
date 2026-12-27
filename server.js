@@ -195,9 +195,9 @@ function createSessionCookie(res, user) {
   res.cookie('akioi_sso_sid', sid, { httpOnly: true, sameSite: 'lax', maxAge: 24 * 3600 * 1000 });
 }
 
-function issueCodeAndRedirect(res, user, clientId, redirectUri, state, nonce = '', ncUsername = '') {
+function issueCodeAndRedirect(res, user, clientId, redirectUri, state, nonce = '', mappedUsername = '') {
   const code = randId(20);
-  authCodes.set(code, { uid: user.uuid, clientId, redirectUri, nonce: nonce || '', ncUsername: ncUsername || '', exp: Date.now() + 5 * 60 * 1000 });
+  authCodes.set(code, { uid: user.uuid, clientId, redirectUri, nonce: nonce || '', mappedUsername: mappedUsername || '', exp: Date.now() + 5 * 60 * 1000 });
   const sep = redirectUri.includes('?') ? '&' : '?';
   let url = `${redirectUri}${sep}code=${encodeURIComponent(code)}`;
   if (state) url += `&state=${encodeURIComponent(state)}`;
@@ -212,9 +212,22 @@ pool.query(`
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
 `).catch(e => console.error('Init sso_nextcloud_bind failed:', e.message));
 
+pool.query(`
+  CREATE TABLE IF NOT EXISTS sso_oj_bind (
+    uid VARCHAR(64) PRIMARY KEY,
+    oj_username VARCHAR(128) NOT NULL UNIQUE,
+    gmt_create DATETIME DEFAULT CURRENT_TIMESTAMP
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+`).catch(e => console.error('Init sso_oj_bind failed:', e.message));
+
 async function getNextcloudBind(uid) {
   const [rows] = await pool.query('SELECT nc_username FROM sso_nextcloud_bind WHERE uid = ? LIMIT 1', [uid]);
   return rows[0] ? rows[0].nc_username : null;
+}
+
+async function getOjBind(uid) {
+  const [rows] = await pool.query('SELECT oj_username FROM sso_oj_bind WHERE uid = ? LIMIT 1', [uid]);
+  return rows[0] ? rows[0].oj_username : null;
 }
 
 function verifyNextcloudCredentials(ncUser, ncPass) {
@@ -297,6 +310,44 @@ function renderBindNextcloudPage({ user, clientId = '', redirectUri = '', state 
 </div></body></html>`;
 }
 
+function renderBindOjPage({ user, clientId = '', redirectUri = '', state = '', nonce = '', error = '' }) {
+  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>绑定 Akioi OJ 账号</title><style>${BASE_CSS}</style></head><body>
+<div class="card">
+  <div class="brand">
+    <img src="/logo.png" alt="Akioi">
+    <h2>绑定 Akioi OJ 账号</h2>
+    <p>当前 Akioi 统一账号：<b>${esc(user.realname || user.username)}</b> (@${esc(user.username)})</p>
+  </div>
+  ${error ? `<div class="alert err">${esc(error)}</div>` : ''}
+  <div style="font-size:13px;color:#475569;margin-bottom:14px;line-height:1.6">
+    首次通过统一账号登录 OJ，请绑定你已有的 OJ 账号（验证原 OJ 账号密码），或直接以当前账号进入：
+  </div>
+  <form method="POST" action="/bind-oj">
+    <input type="hidden" name="action" value="bind">
+    <input type="hidden" name="client_id" value="${esc(clientId)}">
+    <input type="hidden" name="redirect_uri" value="${esc(redirectUri)}">
+    <input type="hidden" name="state" value="${esc(state)}">
+    <input type="hidden" name="nonce" value="${esc(nonce)}">
+    <label>已有 OJ 用户名 *</label>
+    <input name="oj_username" placeholder="请输入原 OJ 用户名" required autofocus>
+    <label>已有 OJ 密码 *</label>
+    <input name="oj_password" type="password" placeholder="请输入原 OJ 密码（仅用于验证归属）" required>
+    <button type="submit">验证并绑定已有 OJ 账号</button>
+  </form>
+  <div style="text-align:center;color:#94a3b8;font-size:12px;margin:14px 0">— 或者 —</div>
+  <form method="POST" action="/bind-oj">
+    <input type="hidden" name="action" value="self">
+    <input type="hidden" name="client_id" value="${esc(clientId)}">
+    <input type="hidden" name="redirect_uri" value="${esc(redirectUri)}">
+    <input type="hidden" name="state" value="${esc(state)}">
+    <input type="hidden" name="nonce" value="${esc(nonce)}">
+    <button type="submit" class="btn sec">直接绑定当前账号 (@${esc(user.username)}) 并进入 OJ</button>
+  </form>
+  <div class="foot">绑定后下次登录将自动直达 OJ，可在账号中心随时解绑</div>
+</div></body></html>`;
+}
+
 async function authorizeOrBind(res, user, clientId, redirectUri, state, nonce = '') {
   if (clientId === 'nextcloud') {
     const boundNcUser = await getNextcloudBind(user.uuid);
@@ -304,6 +355,13 @@ async function authorizeOrBind(res, user, clientId, redirectUri, state, nonce = 
       return res.send(renderBindNextcloudPage({ user, clientId, redirectUri, state, nonce }));
     }
     return issueCodeAndRedirect(res, user, clientId, redirectUri, state, nonce, boundNcUser);
+  }
+  if (clientId === 'akioi-oj' || clientId === 'akioi-excalidraw') {
+    const boundOjUser = await getOjBind(user.uuid);
+    if (!boundOjUser) {
+      return res.send(renderBindOjPage({ user, clientId, redirectUri, state, nonce }));
+    }
+    return issueCodeAndRedirect(res, user, clientId, redirectUri, state, nonce, boundOjUser);
   }
   return issueCodeAndRedirect(res, user, clientId, redirectUri, state, nonce);
 }
@@ -530,7 +588,7 @@ async function sendCode(type, purpose, inputId, btn) {
 </script></body></html>`;
 }
 
-function renderPortalPage(user, { msg = '', error = '', ncBind = '' } = {}) {
+function renderPortalPage(user, { msg = '', error = '', ncBind = '', ojBind = '' } = {}) {
   const isRoot = (user.roles || []).includes('root');
   return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Akioi 账号中心</title><style>${BASE_CSS}</style></head><body>
@@ -557,10 +615,16 @@ function renderPortalPage(user, { msg = '', error = '', ncBind = '' } = {}) {
     <a class="app-tile" href="https://fastoj.akioi.top/excalidraw/" target="_blank"><b>🎨 Akioi 在线画板</b><span>支持云端保存与离线 PWA 的手绘白板</span></a>
     <a class="app-tile" href="https://fastdownload.akioi.top" target="_blank"><b>☁️ Akioi 云盘</b><span>课件与软件资源下载</span></a>
   </div>
-  <h3 style="margin:20px 0 10px;font-size:15px">已绑定网盘账号</h3>
-  <div style="display:flex;align-items:center;gap:12px;margin-bottom:14px;font-size:13px;color:#475569">
-    ${ncBind ? `<span>当前已绑定 Nextcloud 账号：<b>${esc(ncBind)}</b></span>
-    <form method="POST" action="/unbind-nextcloud" style="margin:0"><button type="submit" class="btn sm danger">解除绑定</button></form>` : '<span>尚未绑定网盘账号（首次从网盘点击 SSO 登录时将自动弹出绑定页）</span>'}
+  <h3 style="margin:20px 0 10px;font-size:15px">已绑定应用账号</h3>
+  <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px;font-size:13px;color:#475569">
+    <div style="display:flex;align-items:center;gap:12px">
+      ${ojBind ? `<span>🚀 Akioi OJ：<b>${esc(ojBind)}</b></span>
+      <form method="POST" action="/unbind-oj" style="margin:0"><button type="submit" class="btn sm danger">解除绑定</button></form>` : '<span>🚀 Akioi OJ：尚未绑定（首次从 OJ 点击 SSO 登录时自动弹出绑定页）</span>'}
+    </div>
+    <div style="display:flex;align-items:center;gap:12px">
+      ${ncBind ? `<span>☁️ Akioi 云盘：<b>${esc(ncBind)}</b></span>
+      <form method="POST" action="/unbind-nextcloud" style="margin:0"><button type="submit" class="btn sm danger">解除绑定</button></form>` : '<span>☁️ Akioi 云盘：尚未绑定（首次从网盘点击 SSO 登录时自动弹出绑定页）</span>'}
+    </div>
   </div>
   <h3 style="margin:20px 0 10px;font-size:15px">修改登录密码</h3>
   <form method="POST" action="/change-password" style="max-width:460px">
@@ -578,7 +642,8 @@ app.get('/', async (req, res) => {
   const user = getSession(req);
   if (user) {
     const ncBind = await getNextcloudBind(user.uuid).catch(() => null);
-    return res.send(renderPortalPage(user, { msg: req.query.msg, error: req.query.error, ncBind: ncBind || '' }));
+    const ojBind = await getOjBind(user.uuid).catch(() => null);
+    return res.send(renderPortalPage(user, { msg: req.query.msg, error: req.query.error, ncBind: ncBind || '', ojBind: ojBind || '' }));
   }
   const mode = ['register', 'reset'].includes(req.query.mode) ? req.query.mode : 'login';
   res.send(renderAuthPage({ mode, msg: req.query.msg, error: req.query.error }));
@@ -834,6 +899,65 @@ app.post('/unbind-nextcloud', async (req, res) => {
   res.redirect('/?msg=' + encodeURIComponent('已解除网盘账号绑定'));
 });
 
+app.post('/bind-oj', async (req, res) => {
+  try {
+    const sess = getSession(req);
+    if (!sess) return res.redirect('/');
+    const action = req.body.action === 'self' ? 'self' : 'bind';
+    const clientId = String(req.body.client_id || 'akioi-oj').trim();
+    const redirectUri = String(req.body.redirect_uri || '').trim();
+    const state = String(req.body.state || '');
+    const nonce = String(req.body.nonce || '');
+
+    let targetOjUser = '';
+    if (action === 'bind') {
+      const ojUser = String(req.body.oj_username || '').trim();
+      const ojPass = String(req.body.oj_password || '');
+      if (!ojUser || !ojPass) {
+        return res.status(400).send(renderBindOjPage({ user: sess, clientId, redirectUri, state, nonce, error: '请输入 OJ 用户名和密码' }));
+      }
+      const [rows] = await pool.query(
+        'SELECT username, password, status FROM user_info WHERE username = ? OR email = ? OR phone = ? LIMIT 1',
+        [ojUser, ojUser, ojUser]
+      );
+      const u = rows[0];
+      if (!u || u.status !== 0 || (u.password !== md5(ojPass) && u.password !== ojPass)) {
+        return res.status(401).send(renderBindOjPage({ user: sess, clientId, redirectUri, state, nonce, error: 'OJ 用户名或密码错误' }));
+      }
+      targetOjUser = u.username;
+    } else {
+      targetOjUser = sess.username;
+    }
+
+    const [conflict] = await pool.query('SELECT uid FROM sso_oj_bind WHERE oj_username = ? AND uid != ? LIMIT 1', [targetOjUser, sess.uuid]);
+    if (conflict.length) {
+      return res.status(409).send(renderBindOjPage({ user: sess, clientId, redirectUri, state, nonce, error: `OJ 账号「${targetOjUser}」已被其他统一账号绑定` }));
+    }
+
+    await pool.query(
+      'INSERT INTO sso_oj_bind (uid, oj_username) VALUES (?, ?) ON DUPLICATE KEY UPDATE oj_username = VALUES(oj_username)',
+      [sess.uuid, targetOjUser]
+    );
+
+    if (clientId && redirectUri) {
+      const [cRows] = await pool.query('SELECT * FROM sso_client WHERE client_id = ? AND status = 1 LIMIT 1', [clientId]);
+      if (cRows[0] && isRedirectAllowed(cRows[0], redirectUri)) {
+        return issueCodeAndRedirect(res, sess, clientId, redirectUri, state, nonce, targetOjUser);
+      }
+    }
+    res.redirect('/?msg=' + encodeURIComponent(`已成功绑定 OJ 账号：${targetOjUser}`));
+  } catch (e) {
+    res.status(500).send('Bind OJ Error: ' + e.message);
+  }
+});
+
+app.post('/unbind-oj', async (req, res) => {
+  const sess = getSession(req);
+  if (!sess) return res.redirect('/');
+  await pool.query('DELETE FROM sso_oj_bind WHERE uid = ?', [sess.uuid]);
+  res.redirect('/?msg=' + encodeURIComponent('已解除 OJ 账号绑定'));
+});
+
 app.post('/change-password', async (req, res) => {
   const sess = getSession(req);
   if (!sess) return res.redirect('/');
@@ -924,11 +1048,11 @@ app.post('/token', async (req, res) => {
     const isHttps = req.socket && req.socket.encrypted;
     const proto = req.headers['x-forwarded-proto'] || (isHttps ? 'https' : 'http');
     const issuer = `${proto}://${req.headers.host}`;
-    const mappedUsername = entry.ncUsername || user.username;
+    const mappedUsername = entry.mappedUsername || user.username;
     const accessToken = jwt.sign({ sub: user.uuid, username: mappedUsername, roles: user.roles }, JWT_SECRET, { expiresIn: '24h' });
     const idPayload = {
       iss: issuer,
-      sub: entry.ncUsername ? `nc:${entry.ncUsername}` : user.uuid,
+      sub: entry.mappedUsername ? `${clientId}:${entry.mappedUsername}` : user.uuid,
       aud: clientId,
       preferred_username: mappedUsername,
       username: mappedUsername,
