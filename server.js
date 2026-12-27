@@ -6,6 +6,7 @@ const express = require('express');
 const cookieParser = require('cookie-parser');
 const jwt = require('jsonwebtoken');
 const mysql = require('mysql2/promise');
+const nodemailer = require('nodemailer');
 
 const PORT = Number(process.env.PORT || 8400);
 const DB_HOST = process.env.DB_HOST || 'hoj-mysql';
@@ -16,6 +17,29 @@ const DB_NAME = process.env.DB_NAME || 'hoj';
 const JWT_SECRET = process.env.JWT_SECRET || 'akioi-sso-jwt-secret-2026';
 const SSL_CERT = process.env.SSL_CERT || '';
 const SSL_KEY = process.env.SSL_KEY || '';
+
+// Email (SMTP) config
+const SMTP_HOST = process.env.SMTP_HOST || 'smtp.qq.com';
+const SMTP_PORT = Number(process.env.SMTP_PORT || 465);
+const SMTP_SECURE = String(process.env.SMTP_SECURE || 'true') !== 'false';
+const SMTP_USER = process.env.SMTP_USER || '';
+const SMTP_PASS = process.env.SMTP_PASS || '';
+
+// Aliyun SMS config
+const ALIYUN_SMS_ENDPOINT = process.env.ALIYUN_SMS_ENDPOINT || 'dysmsapi.aliyuncs.com';
+const ALIYUN_SMS_ACCESS_KEY_ID = process.env.ALIYUN_SMS_ACCESS_KEY_ID || '';
+const ALIYUN_SMS_ACCESS_KEY_SECRET = process.env.ALIYUN_SMS_ACCESS_KEY_SECRET || '';
+const ALIYUN_SMS_SIGN_NAME = process.env.ALIYUN_SMS_SIGN_NAME || '';
+const ALIYUN_SMS_RESET_TEMPLATE_CODE = process.env.ALIYUN_SMS_RESET_TEMPLATE_CODE || '';
+
+const mailTransporter = (SMTP_USER && SMTP_PASS) ? nodemailer.createTransport({
+  host: SMTP_HOST,
+  port: SMTP_PORT,
+  secure: SMTP_SECURE,
+  auth: { user: SMTP_USER, pass: SMTP_PASS }
+}) : null;
+
+const smsEnabled = Boolean(ALIYUN_SMS_ACCESS_KEY_ID && ALIYUN_SMS_ACCESS_KEY_SECRET && ALIYUN_SMS_SIGN_NAME && ALIYUN_SMS_RESET_TEMPLATE_CODE);
 
 const pool = mysql.createPool({
   host: DB_HOST,
@@ -30,6 +54,87 @@ const pool = mysql.createPool({
 
 const sessions = new Map();
 const authCodes = new Map();
+const verifyCodes = new Map(); // key: `${purpose}:${target}` -> { code, exp, sentAt }
+
+function gen6Code() {
+  return String(Math.floor(100000 + Math.random() * 900000));
+}
+
+function checkCode(purpose, target, code) {
+  const key = `${purpose}:${target}`;
+  const entry = verifyCodes.get(key);
+  if (!entry || entry.exp < Date.now() || entry.code !== String(code || '').trim()) {
+    return false;
+  }
+  verifyCodes.delete(key);
+  return true;
+}
+
+function popEncode(str) {
+  return encodeURIComponent(String(str))
+    .replace(/!/g, '%21')
+    .replace(/'/g, '%27')
+    .replace(/\(/g, '%28')
+    .replace(/\)/g, '%29')
+    .replace(/\*/g, '%2A');
+}
+
+function sendAliyunSms(phone, code, templateCode = ALIYUN_SMS_RESET_TEMPLATE_CODE) {
+  return new Promise((resolve, reject) => {
+    if (!smsEnabled) return reject(new Error('短信服务未配置'));
+    const params = {
+      AccessKeyId: ALIYUN_SMS_ACCESS_KEY_ID,
+      Action: 'SendSms',
+      Format: 'JSON',
+      PhoneNumbers: phone,
+      RegionId: 'cn-hangzhou',
+      SignName: ALIYUN_SMS_SIGN_NAME,
+      SignatureMethod: 'HMAC-SHA1',
+      SignatureNonce: randId(12),
+      SignatureVersion: '1.0',
+      TemplateCode: templateCode,
+      TemplateParam: JSON.stringify({ code }),
+      Timestamp: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+      Version: '2017-05-25'
+    };
+    const sortedKeys = Object.keys(params).sort();
+    const canonicalized = sortedKeys.map(k => `${popEncode(k)}=${popEncode(params[k])}`).join('&');
+    const stringToSign = `GET&%2F&${popEncode(canonicalized)}`;
+    const signature = crypto
+      .createHmac('sha1', `${ALIYUN_SMS_ACCESS_KEY_SECRET}&`)
+      .update(stringToSign)
+      .digest('base64');
+    const url = `https://${ALIYUN_SMS_ENDPOINT}/?Signature=${popEncode(signature)}&${canonicalized}`;
+    https.get(url, (resp) => {
+      let raw = '';
+      resp.on('data', chunk => { raw += chunk; });
+      resp.on('end', () => {
+        try {
+          const data = JSON.parse(raw);
+          if (data.Code === 'OK') return resolve(data);
+          reject(new Error(data.Message || data.Code || '短信发送失败'));
+        } catch (e) {
+          reject(new Error('短信接口响应解析失败'));
+        }
+      });
+    }).on('error', reject);
+  });
+}
+
+async function sendVerifyEmail(email, code, title = 'Akioi 账号验证码') {
+  if (!mailTransporter) throw new Error('邮箱服务未配置');
+  await mailTransporter.sendMail({
+    from: `"Akioi 账号中心" <${SMTP_USER}>`,
+    to: email,
+    subject: `${title}：${code}`,
+    html: `<div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:24px;border:1px solid #e2e8f0;border-radius:12px">
+      <h2 style="margin:0 0 12px;color:#0f172a">${esc(title)}</h2>
+      <p style="color:#475569;font-size:14px">您正在进行 Akioi 统一账号安全验证，验证码为：</p>
+      <div style="font-size:30px;font-weight:800;letter-spacing:6px;color:#2563eb;padding:14px 0">${esc(code)}</div>
+      <p style="color:#94a3b8;font-size:12px">验证码 5 分钟内有效，请勿泄露给他人。如非本人操作请忽略本邮件。</p>
+    </div>`
+  });
+}
 
 function md5(str) {
   return crypto.createHash('md5').update(String(str)).digest('hex');
@@ -133,7 +238,14 @@ label{display:block;font-size:12px;font-weight:600;color:#475569;margin-bottom:4
 input,textarea{width:100%;padding:10px 12px;border:1px solid #cbd5e1;border-radius:9px;margin-bottom:12px;font-size:14px;outline:none;transition:border .15s}
 input:focus,textarea:focus{border-color:#2563eb;box-shadow:0 0 0 3px rgba(37,99,235,.12)}
 .row2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.code-row{display:flex;gap:8px;align-items:stretch;margin-bottom:12px}
+.code-row input{margin-bottom:0;flex:1}
+.code-row button{width:auto;white-space:nowrap;padding:0 14px;height:auto;font-size:13px}
+.sub-tabs{display:flex;gap:8px;margin-bottom:12px}
+.sub-tab{flex:1;text-align:center;padding:6px;border:1px solid #cbd5e1;border-radius:8px;font-size:12px;font-weight:600;color:#475569;cursor:pointer;background:#fff}
+.sub-tab.active{border-color:#2563eb;color:#2563eb;background:#eff6ff}
 button,.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;width:100%;height:40px;border:0;border-radius:9px;background:#2563eb;color:#fff;font-size:14px;font-weight:600;cursor:pointer;text-decoration:none;transition:all .15s}
+button:disabled{opacity:.6;cursor:not-allowed}
 button:hover,.btn:hover{background:#1d4ed8}
 .btn.sec{background:#f1f5f9;color:#334155;border:1px solid #e2e8f0}
 .btn.sec:hover{background:#e2e8f0}
@@ -156,6 +268,7 @@ th{background:#f8fafc;color:#475569}
 
 function renderAuthPage({ mode = 'login', clientName = '', clientId = '', redirectUri = '', state = '', error = '', msg = '' }) {
   const qs = `client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&state=${encodeURIComponent(state)}`;
+  const emailRequired = Boolean(mailTransporter);
   return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Akioi 统一账号中心 (SSO)</title><style>${BASE_CSS}</style></head><body>
 <div class="card">
@@ -167,7 +280,9 @@ function renderAuthPage({ mode = 'login', clientName = '', clientId = '', redire
   <div class="tabs">
     <a class="tab ${mode === 'login' ? 'active' : ''}" href="/authorize?mode=login&${qs}">账号登录</a>
     <a class="tab ${mode === 'register' ? 'active' : ''}" href="/authorize?mode=register&${qs}">注册新账号</a>
+    <a class="tab ${mode === 'reset' ? 'active' : ''}" href="/authorize?mode=reset&${qs}">忘记密码</a>
   </div>
+  <div id="js-alert" style="display:none"></div>
   ${error ? `<div class="alert err">${esc(error)}</div>` : ''}
   ${msg ? `<div class="alert ok">${esc(msg)}</div>` : ''}
   ${mode === 'register' ? `
@@ -181,13 +296,48 @@ function renderAuthPage({ mode = 'login', clientName = '', clientId = '', redire
       <div><label>真实姓名 *</label><input name="realname" placeholder="请输入真实姓名" required></div>
       <div><label>手机号 *</label><input name="phone" placeholder="11位手机号" required></div>
     </div>
-    <label>邮箱（选填）</label>
-    <input name="email" type="email" placeholder="example@akioi.top">
+    <label>邮箱 ${emailRequired ? '*' : '（选填）'}</label>
+    <div class="code-row">
+      <input id="reg-email" name="email" type="email" placeholder="example@qq.com" ${emailRequired ? 'required' : ''}>
+      ${emailRequired ? '<button type="button" class="btn sec" id="btn-reg-email" onclick="sendCode(\'email\',\'register\',\'reg-email\',this)">获取验证码</button>' : ''}
+    </div>
+    ${emailRequired ? '<label>邮箱验证码 *</label><input name="emailCode" placeholder="请输入6位邮箱验证码" required>' : ''}
     <div class="row2">
       <div><label>设置密码 *</label><input name="password" type="password" placeholder="至少6位" required></div>
       <div><label>确认密码 *</label><input name="password2" type="password" placeholder="再次输入密码" required></div>
     </div>
     <button type="submit">注册并登录</button>
+  </form>` : mode === 'reset' ? `
+  <form method="POST" action="/reset-password">
+    <input type="hidden" name="client_id" value="${esc(clientId)}">
+    <input type="hidden" name="redirect_uri" value="${esc(redirectUri)}">
+    <input type="hidden" name="state" value="${esc(state)}">
+    <input type="hidden" id="reset-channel" name="channel" value="${smsEnabled ? 'sms' : 'email'}">
+    <div class="sub-tabs">
+      ${smsEnabled ? `<div class="sub-tab active" id="tab-sms" onclick="switchReset('sms')">📱 短信验证码</div>` : ''}
+      ${mailTransporter ? `<div class="sub-tab ${!smsEnabled ? 'active' : ''}" id="tab-email" onclick="switchReset('email')">📧 邮箱验证码</div>` : ''}
+    </div>
+    <div id="reset-sms-box" style="display:${smsEnabled ? 'block' : 'none'}">
+      <label>绑定手机号 *</label>
+      <div class="code-row">
+        <input id="reset-phone" name="phone" placeholder="请输入11位手机号">
+        <button type="button" class="btn sec" onclick="sendCode('sms','reset','reset-phone',this)">获取短信</button>
+      </div>
+    </div>
+    <div id="reset-email-box" style="display:${smsEnabled ? 'none' : 'block'}">
+      <label>绑定邮箱 *</label>
+      <div class="code-row">
+        <input id="reset-email" name="email" type="email" placeholder="请输入绑定邮箱">
+        <button type="button" class="btn sec" onclick="sendCode('email','reset','reset-email',this)">获取邮件</button>
+      </div>
+    </div>
+    <label>验证码 *</label>
+    <input name="code" placeholder="请输入6位验证码" required>
+    <div class="row2">
+      <div><label>新密码 *</label><input name="password" type="password" placeholder="至少6位" required></div>
+      <div><label>确认新密码 *</label><input name="password2" type="password" placeholder="再次输入新密码" required></div>
+    </div>
+    <button type="submit">重置密码</button>
   </form>` : `
   <form method="POST" action="/login">
     <input type="hidden" name="client_id" value="${esc(clientId)}">
@@ -200,7 +350,53 @@ function renderAuthPage({ mode = 'login', clientName = '', clientId = '', redire
     <button type="submit">登录并授权</button>
   </form>`}
   <div class="foot">Akioi Unified Identity · Standard OAuth2 / OIDC</div>
-</div></body></html>`;
+</div>
+<script>
+function showMsg(text, ok) {
+  var el = document.getElementById('js-alert');
+  el.className = 'alert ' + (ok ? 'ok' : 'err');
+  el.textContent = text;
+  el.style.display = 'block';
+}
+function switchReset(ch) {
+  document.getElementById('reset-channel').value = ch;
+  var ts = document.getElementById('tab-sms'), te = document.getElementById('tab-email');
+  if (ts) ts.className = 'sub-tab' + (ch === 'sms' ? ' active' : '');
+  if (te) te.className = 'sub-tab' + (ch === 'email' ? ' active' : '');
+  document.getElementById('reset-sms-box').style.display = ch === 'sms' ? 'block' : 'none';
+  document.getElementById('reset-email-box').style.display = ch === 'email' ? 'block' : 'none';
+}
+async function sendCode(type, purpose, inputId, btn) {
+  var val = (document.getElementById(inputId).value || '').trim();
+  if (!val) return showMsg(type === 'sms' ? '请先输入手机号' : '请先输入邮箱', false);
+  btn.disabled = true;
+  var orig = btn.textContent;
+  btn.textContent = '发送中...';
+  try {
+    var url = type === 'sms' ? '/api/send-sms-code' : '/api/send-email-code';
+    var body = type === 'sms' ? { phone: val, purpose: purpose } : { email: val, purpose: purpose };
+    var resp = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    var data = await resp.json();
+    if (!resp.ok || data.error) {
+      showMsg(data.error || '发送失败', false);
+      btn.disabled = false;
+      btn.textContent = orig;
+      return;
+    }
+    showMsg(data.msg || '验证码已发送，5分钟内有效', true);
+    var sec = 60;
+    var timer = setInterval(function() {
+      sec--;
+      if (sec <= 0) { clearInterval(timer); btn.disabled = false; btn.textContent = orig; }
+      else btn.textContent = sec + 's';
+    }, 1000);
+  } catch (e) {
+    showMsg('网络错误：' + e.message, false);
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+</script></body></html>`;
 }
 
 function renderPortalPage(user, { msg = '', error = '' } = {}) {
@@ -245,12 +441,13 @@ function renderPortalPage(user, { msg = '', error = '' } = {}) {
 app.get('/', (req, res) => {
   const user = getSession(req);
   if (user) return res.send(renderPortalPage(user, { msg: req.query.msg, error: req.query.error }));
-  res.send(renderAuthPage({ mode: req.query.mode === 'register' ? 'register' : 'login' }));
+  const mode = ['register', 'reset'].includes(req.query.mode) ? req.query.mode : 'login';
+  res.send(renderAuthPage({ mode, msg: req.query.msg, error: req.query.error }));
 });
 
 app.get('/authorize', async (req, res) => {
   try {
-    const mode = req.query.mode === 'register' ? 'register' : 'login';
+    const mode = ['register', 'reset'].includes(req.query.mode) ? req.query.mode : 'login';
     const clientId = String(req.query.client_id || '').trim();
     const redirectUri = String(req.query.redirect_uri || '').trim();
     const state = String(req.query.state || '');
@@ -305,12 +502,101 @@ app.post('/login', async (req, res) => {
   }
 });
 
+app.post('/api/send-email-code', async (req, res) => {
+  try {
+    if (!mailTransporter) return res.status(400).json({ error: '邮箱服务未配置' });
+    const email = String(req.body.email || '').trim().toLowerCase();
+    const purpose = req.body.purpose === 'reset' ? 'reset_email' : 'register_email';
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ error: '请输入有效的邮箱地址' });
+
+    const key = `${purpose}:${email}`;
+    const prev = verifyCodes.get(key);
+    if (prev && Date.now() - prev.sentAt < 60 * 1000) {
+      return res.status(429).json({ error: '发送过于频繁，请 60 秒后再试' });
+    }
+    if (purpose === 'register_email') {
+      const [exist] = await pool.query('SELECT uuid FROM user_info WHERE email = ? LIMIT 1', [email]);
+      if (exist.length) return res.status(400).json({ error: '该邮箱已被注册' });
+    } else {
+      const [exist] = await pool.query('SELECT uuid FROM user_info WHERE email = ? LIMIT 1', [email]);
+      if (!exist.length) return res.status(404).json({ error: '未找到绑定该邮箱的账号' });
+    }
+    const code = gen6Code();
+    await sendVerifyEmail(email, code, purpose === 'reset_email' ? 'Akioi 重置密码验证码' : 'Akioi 注册验证码');
+    verifyCodes.set(key, { code, exp: Date.now() + 5 * 60 * 1000, sentAt: Date.now() });
+    res.json({ msg: '邮箱验证码已发送，请查收邮件（5分钟内有效）' });
+  } catch (e) {
+    res.status(500).json({ error: '邮件发送失败：' + e.message });
+  }
+});
+
+app.post('/api/send-sms-code', async (req, res) => {
+  try {
+    if (!smsEnabled) return res.status(400).json({ error: '短信服务未配置' });
+    const phone = String(req.body.phone || '').trim();
+    const purpose = req.body.purpose === 'register' ? 'register_sms' : 'reset_sms';
+    if (!/^1\d{10}$/.test(phone)) return res.status(400).json({ error: '请输入有效的 11 位手机号' });
+
+    const key = `${purpose}:${phone}`;
+    const prev = verifyCodes.get(key);
+    if (prev && Date.now() - prev.sentAt < 60 * 1000) {
+      return res.status(429).json({ error: '发送过于频繁，请 60 秒后再试' });
+    }
+    if (purpose === 'reset_sms') {
+      const [exist] = await pool.query('SELECT uuid FROM user_info WHERE phone = ? LIMIT 1', [phone]);
+      if (!exist.length) return res.status(404).json({ error: '未找到绑定该手机号的账号' });
+    }
+    const code = gen6Code();
+    await sendAliyunSms(phone, code, ALIYUN_SMS_RESET_TEMPLATE_CODE);
+    verifyCodes.set(key, { code, exp: Date.now() + 5 * 60 * 1000, sentAt: Date.now() });
+    res.json({ msg: '短信验证码已发送，请注意查收（5分钟内有效）' });
+  } catch (e) {
+    res.status(500).json({ error: '短信发送失败：' + e.message });
+  }
+});
+
+app.post('/reset-password', async (req, res) => {
+  try {
+    const channel = req.body.channel === 'email' ? 'email' : 'sms';
+    const phone = String(req.body.phone || '').trim();
+    const email = String(req.body.email || '').trim().toLowerCase();
+    const code = String(req.body.code || '').trim();
+    const password = String(req.body.password || '');
+    const password2 = String(req.body.password2 || '');
+    const clientId = String(req.body.client_id || '').trim();
+    const redirectUri = String(req.body.redirect_uri || '').trim();
+    const state = String(req.body.state || '');
+
+    const fail = (error) => res.status(400).send(renderAuthPage({ mode: 'reset', clientId, redirectUri, state, error }));
+    if (password.length < 6) return fail('新密码长度不能少于 6 位');
+    if (password !== password2) return fail('两次输入的新密码不一致');
+
+    if (channel === 'sms') {
+      if (!/^1\d{10}$/.test(phone)) return fail('请输入有效的 11 位手机号');
+      if (!checkCode('reset_sms', phone, code)) return fail('短信验证码错误或已过期');
+      const [rows] = await pool.query('SELECT uuid FROM user_info WHERE phone = ? LIMIT 1', [phone]);
+      if (!rows.length) return fail('未找到绑定该手机号的账号');
+      await pool.query('UPDATE user_info SET password = ? WHERE uuid = ?', [md5(password), rows[0].uuid]);
+    } else {
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return fail('请输入有效的邮箱地址');
+      if (!checkCode('reset_email', email, code)) return fail('邮箱验证码错误或已过期');
+      const [rows] = await pool.query('SELECT uuid FROM user_info WHERE email = ? LIMIT 1', [email]);
+      if (!rows.length) return fail('未找到绑定该邮箱的账号');
+      await pool.query('UPDATE user_info SET password = ? WHERE uuid = ?', [md5(password), rows[0].uuid]);
+    }
+    res.send(renderAuthPage({ mode: 'login', clientId, redirectUri, state, msg: '密码重置成功，请使用新密码登录' }));
+  } catch (e) {
+    res.status(500).send('Reset Password Error: ' + e.message);
+  }
+});
+
 app.post('/register', async (req, res) => {
   try {
     const username = String(req.body.username || '').trim();
     const realname = String(req.body.realname || '').trim();
     const phone = String(req.body.phone || '').trim();
-    const email = String(req.body.email || '').trim() || null;
+    const email = String(req.body.email || '').trim().toLowerCase() || null;
+    const emailCode = String(req.body.emailCode || '').trim();
     const password = String(req.body.password || '');
     const password2 = String(req.body.password2 || '');
     const clientId = String(req.body.client_id || '').trim();
@@ -321,6 +607,10 @@ app.post('/register', async (req, res) => {
     if (username.length < 3 || username.length > 20) return fail('用户名长度需在 3~20 位之间');
     if (!realname) return fail('请填写真实姓名');
     if (!/^1\d{10}$/.test(phone)) return fail('请输入有效的 11 位手机号');
+    if (mailTransporter) {
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return fail('请输入有效的邮箱地址');
+      if (!checkCode('register_email', email, emailCode)) return fail('邮箱验证码错误或已过期');
+    }
     if (password.length < 6) return fail('密码长度不能少于 6 位');
     if (password !== password2) return fail('两次输入的密码不一致');
 
