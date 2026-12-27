@@ -28,15 +28,19 @@ const pool = mysql.createPool({
   connectionLimit: 10
 });
 
-const sessions = new Map(); // sid -> { uid, username, realname, email, avatar, roles, exp }
-const authCodes = new Map(); // code -> { uid, clientId, redirectUri, exp }
+const sessions = new Map();
+const authCodes = new Map();
 
 function md5(str) {
   return crypto.createHash('md5').update(String(str)).digest('hex');
 }
 
-function randId(bytes = 24) {
+function randId(bytes = 16) {
   return crypto.randomBytes(bytes).toString('hex');
+}
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
 function isRedirectAllowed(client, redirectUri) {
@@ -57,12 +61,18 @@ function getSession(req) {
 }
 
 async function loadUserByUid(uid) {
-  const [rows] = await pool.query('SELECT uuid, username, realname, nickname, email, avatar, status FROM user_info WHERE uuid = ? LIMIT 1', [uid]);
+  const [rows] = await pool.query('SELECT uuid, username, realname, nickname, email, phone, avatar, status FROM user_info WHERE uuid = ? LIMIT 1', [uid]);
   if (!rows.length) return null;
   const u = rows[0];
   const [rRows] = await pool.query('SELECT r.role FROM role r JOIN user_role ur ON ur.role_id = r.id WHERE ur.uid = ?', [uid]);
   u.roles = rRows.map(r => r.role);
   return u;
+}
+
+function createSessionCookie(res, user) {
+  const sid = randId(24);
+  sessions.set(sid, { ...user, exp: Date.now() + 24 * 3600 * 1000 });
+  res.cookie('akioi_sso_sid', sid, { httpOnly: true, sameSite: 'lax', maxAge: 24 * 3600 * 1000 });
 }
 
 function issueCodeAndRedirect(res, user, clientId, redirectUri, state) {
@@ -79,7 +89,6 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
 
-// CORS for browser SDK & OIDC discovery
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
   res.setHeader('Access-Control-Allow-Credentials', 'true');
@@ -89,9 +98,8 @@ app.use((req, res, next) => {
   next();
 });
 
-app.get('/akioi-sso-client.js', (req, res) => {
-  res.sendFile(__dirname + '/akioi-sso-client.js');
-});
+app.get('/logo.png', (req, res) => res.sendFile(__dirname + '/logo.png'));
+app.get('/akioi-sso-client.js', (req, res) => res.sendFile(__dirname + '/akioi-sso-client.js'));
 
 app.get('/.well-known/openid-configuration', (req, res) => {
   const proto = req.headers['x-forwarded-proto'] || (SSL_CERT ? 'https' : req.protocol);
@@ -109,47 +117,140 @@ app.get('/.well-known/openid-configuration', (req, res) => {
   });
 });
 
-function renderLoginHtml({ clientName, clientId, redirectUri, state, error, user }) {
-  const esc = s => String(s || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  return `<!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Akioi 统一单点登录 (SSO)</title>
-<style>
-*{box-sizing:border-box}body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,#eff6ff,#f8fafc,#ecfeff);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Microsoft YaHei",sans-serif;padding:16px}
-.card{width:100%;max-width:400px;background:#fff;border-radius:16px;padding:32px 28px;box-shadow:0 20px 50px rgba(15,23,42,.08);border:1px solid #e2e8f0}
-h2{margin:0 0 6px;text-align:center;color:#0f172a;font-size:21px}
-.sub{margin:0 0 20px;text-align:center;color:#64748b;font-size:13px}
-input{width:100%;height:40px;padding:0 12px;border:1px solid #cbd5e1;border-radius:8px;margin-bottom:12px;font-size:14px}
-button{width:100%;height:40px;border:0;border-radius:8px;background:#2563eb;color:#fff;font-size:14px;font-weight:600;cursor:pointer}
-button:hover{background:#1d4ed8}
-.err{background:#fef2f2;color:#dc2626;border:1px solid #fecaca;padding:8px 10px;border-radius:8px;font-size:13px;margin-bottom:12px}
-.ok{background:#ecfdf5;color:#047857;border:1px solid #a7f3d0;padding:12px;border-radius:8px;font-size:13px;text-align:center;margin-bottom:12px}
-.links{margin-top:14px;text-align:center;font-size:12px;color:#64748b}
-.links a{color:#2563eb;text-decoration:none}
-</style></head><body><div class="card">
-<h2>Akioi 单点登录中心</h2>
-<p class="sub">${clientName ? '正在登录应用：<b>' + esc(clientName) + '</b>' : '使用 Akioi 账号一站式登录全站服务'}</p>
-${error ? '<div class="err">' + esc(error) + '</div>' : ''}
-${user ? '<div class="ok">当前已登录：<b>' + esc(user.username) + '</b><br><br><a href="/logout">退出登录</a></div>' : `
-<form method="POST" action="/login">
-  <input type="hidden" name="client_id" value="${esc(clientId)}">
-  <input type="hidden" name="redirect_uri" value="${esc(redirectUri)}">
-  <input type="hidden" name="state" value="${esc(state)}">
-  <input name="username" placeholder="Akioi 用户名" required autofocus>
-  <input name="password" type="password" placeholder="密码" required>
-  <button type="submit">登录并授权</button>
-</form>`}
-<div class="links">Powered by Akioi SSO · OAuth2 / OIDC</div>
+const BASE_CSS = `
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:radial-gradient(circle at 15% 20%,#dbeafe 0%,transparent 45%),radial-gradient(circle at 85% 80%,#e0e7ff 0%,transparent 45%),#f8fafc;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;color:#0f172a;padding:20px}
+.card{width:100%;max-width:440px;background:rgba(255,255,255,.96);border-radius:18px;padding:30px 28px;box-shadow:0 24px 60px rgba(15,23,42,.1);border:1px solid #e2e8f0}
+.card.wide{max-width:860px}
+.brand{text-align:center;margin-bottom:18px}
+.brand img{height:54px;margin-bottom:6px}
+.brand h2{margin:0;font-size:21px;font-weight:800;letter-spacing:-.3px}
+.brand p{margin:6px 0 0;font-size:13px;color:#64748b}
+.tabs{display:flex;background:#f1f5f9;border-radius:10px;padding:4px;margin-bottom:18px}
+.tab{flex:1;text-align:center;padding:8px;border-radius:8px;font-size:13px;font-weight:600;color:#64748b;cursor:pointer;text-decoration:none}
+.tab.active{background:#fff;color:#2563eb;box-shadow:0 2px 8px rgba(15,23,42,.06)}
+label{display:block;font-size:12px;font-weight:600;color:#475569;margin-bottom:4px}
+input,textarea{width:100%;padding:10px 12px;border:1px solid #cbd5e1;border-radius:9px;margin-bottom:12px;font-size:14px;outline:none;transition:border .15s}
+input:focus,textarea:focus{border-color:#2563eb;box-shadow:0 0 0 3px rgba(37,99,235,.12)}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+button,.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;width:100%;height:40px;border:0;border-radius:9px;background:#2563eb;color:#fff;font-size:14px;font-weight:600;cursor:pointer;text-decoration:none;transition:all .15s}
+button:hover,.btn:hover{background:#1d4ed8}
+.btn.sec{background:#f1f5f9;color:#334155;border:1px solid #e2e8f0}
+.btn.sec:hover{background:#e2e8f0}
+.btn.danger{background:#ef4444;color:#fff}
+.btn.sm{width:auto;height:30px;padding:0 12px;font-size:12px}
+.alert{padding:10px 12px;border-radius:9px;font-size:13px;margin-bottom:14px}
+.alert.err{background:#fef2f2;color:#b91c1c;border:1px solid #fecaca}
+.alert.ok{background:#ecfdf5;color:#047857;border:1px solid #a7f3d0}
+.grid-apps{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px;margin:16px 0}
+.app-tile{display:block;padding:14px;border:1px solid #e2e8f0;border-radius:12px;text-decoration:none;color:inherit;background:#fff;transition:all .15s}
+.app-tile:hover{border-color:#2563eb;transform:translateY(-2px);box-shadow:0 8px 20px rgba(37,99,235,.08)}
+.app-tile b{display:block;font-size:15px;color:#0f172a;margin-bottom:4px}
+.app-tile span{font-size:12px;color:#64748b}
+.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;background:#dbeafe;color:#1d4ed8;margin-right:4px}
+table{width:100%;border-collapse:collapse;font-size:13px;margin-top:12px}
+th,td{border:1px solid #e2e8f0;padding:8px 10px;text-align:left}
+th{background:#f8fafc;color:#475569}
+.foot{margin-top:16px;text-align:center;font-size:12px;color:#94a3b8}
+`;
+
+function renderAuthPage({ mode = 'login', clientName = '', clientId = '', redirectUri = '', state = '', error = '', msg = '' }) {
+  const qs = `client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&state=${encodeURIComponent(state)}`;
+  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Akioi 统一账号中心 (SSO)</title><style>${BASE_CSS}</style></head><body>
+<div class="card">
+  <div class="brand">
+    <img src="/logo.png" alt="Akioi">
+    <h2>Akioi 统一账号中心</h2>
+    <p>${clientName ? '正在授权登录：<b>' + esc(clientName) + '</b>' : '一个 Akioi 账号，畅通全站服务'}</p>
+  </div>
+  <div class="tabs">
+    <a class="tab ${mode === 'login' ? 'active' : ''}" href="/authorize?mode=login&${qs}">账号登录</a>
+    <a class="tab ${mode === 'register' ? 'active' : ''}" href="/authorize?mode=register&${qs}">注册新账号</a>
+  </div>
+  ${error ? `<div class="alert err">${esc(error)}</div>` : ''}
+  ${msg ? `<div class="alert ok">${esc(msg)}</div>` : ''}
+  ${mode === 'register' ? `
+  <form method="POST" action="/register">
+    <input type="hidden" name="client_id" value="${esc(clientId)}">
+    <input type="hidden" name="redirect_uri" value="${esc(redirectUri)}">
+    <input type="hidden" name="state" value="${esc(state)}">
+    <label>用户名 *</label>
+    <input name="username" placeholder="3~20位字母/数字/下划线" required>
+    <div class="row2">
+      <div><label>真实姓名 *</label><input name="realname" placeholder="请输入真实姓名" required></div>
+      <div><label>手机号 *</label><input name="phone" placeholder="11位手机号" required></div>
+    </div>
+    <label>邮箱（选填）</label>
+    <input name="email" type="email" placeholder="example@akioi.top">
+    <div class="row2">
+      <div><label>设置密码 *</label><input name="password" type="password" placeholder="至少6位" required></div>
+      <div><label>确认密码 *</label><input name="password2" type="password" placeholder="再次输入密码" required></div>
+    </div>
+    <button type="submit">注册并登录</button>
+  </form>` : `
+  <form method="POST" action="/login">
+    <input type="hidden" name="client_id" value="${esc(clientId)}">
+    <input type="hidden" name="redirect_uri" value="${esc(redirectUri)}">
+    <input type="hidden" name="state" value="${esc(state)}">
+    <label>用户名 / 邮箱 / 手机号</label>
+    <input name="username" placeholder="请输入 Akioi 账号" required autofocus>
+    <label>密码</label>
+    <input name="password" type="password" placeholder="请输入密码" required>
+    <button type="submit">登录并授权</button>
+  </form>`}
+  <div class="foot">Akioi Unified Identity · Standard OAuth2 / OIDC</div>
+</div></body></html>`;
+}
+
+function renderPortalPage(user, { msg = '', error = '' } = {}) {
+  const isRoot = (user.roles || []).includes('root');
+  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Akioi 账号中心</title><style>${BASE_CSS}</style></head><body>
+<div class="card wide">
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;border-bottom:1px solid #e2e8f0;padding-bottom:16px;margin-bottom:16px">
+    <div style="display:flex;align-items:center;gap:12px">
+      <img src="/logo.png" style="height:44px">
+      <div>
+        <div style="font-size:18px;font-weight:800">${esc(user.realname || user.username)} <span style="font-size:13px;font-weight:400;color:#64748b">(@${esc(user.username)})</span></div>
+        <div style="margin-top:4px">${(user.roles || ['default_user']).map(r => `<span class="badge">${esc(r)}</span>`).join('')}</div>
+      </div>
+    </div>
+    <div style="display:flex;gap:8px">
+      ${isRoot ? '<a class="btn sm" href="/admin">SSO 应用管理</a>' : ''}
+      <a class="btn sm sec" href="/logout">退出登录</a>
+    </div>
+  </div>
+  ${error ? `<div class="alert err">${esc(error)}</div>` : ''}
+  ${msg ? `<div class="alert ok">${esc(msg)}</div>` : ''}
+  <h3 style="margin:0 0 8px;font-size:15px">已接入 Akioi 服务</h3>
+  <div class="grid-apps">
+    <a class="app-tile" href="https://fastoj.akioi.top" target="_blank"><b>🚀 Akioi OJ（加速站）</b><span>在线评测、题单、客观题与视频课程</span></a>
+    <a class="app-tile" href="https://akioi.top:8300" target="_blank"><b>🔒 Akioi OJ（源站）</b><span>源站 HTTPS 与网页直播开播</span></a>
+    <a class="app-tile" href="https://fastoj.akioi.top/excalidraw/" target="_blank"><b>🎨 Akioi 在线画板</b><span>支持云端保存与离线 PWA 的手绘白板</span></a>
+    <a class="app-tile" href="https://fastdownload.akioi.top" target="_blank"><b>☁️ Akioi 云盘</b><span>课件与软件资源下载</span></a>
+  </div>
+  <h3 style="margin:20px 0 10px;font-size:15px">修改登录密码</h3>
+  <form method="POST" action="/change-password" style="max-width:460px">
+    <div class="row2">
+      <div><label>当前密码</label><input name="oldPassword" type="password" required></div>
+      <div><label>新密码（至少6位）</label><input name="newPassword" type="password" required></div>
+    </div>
+    <button type="submit" class="btn sm">保存新密码</button>
+  </form>
+  <div class="foot">OIDC Discovery: <code>/.well-known/openid-configuration</code></div>
 </div></body></html>`;
 }
 
 app.get('/', (req, res) => {
   const user = getSession(req);
-  res.send(renderLoginHtml({ user }));
+  if (user) return res.send(renderPortalPage(user, { msg: req.query.msg, error: req.query.error }));
+  res.send(renderAuthPage({ mode: req.query.mode === 'register' ? 'register' : 'login' }));
 });
 
 app.get('/authorize', async (req, res) => {
   try {
+    const mode = req.query.mode === 'register' ? 'register' : 'login';
     const clientId = String(req.query.client_id || '').trim();
     const redirectUri = String(req.query.redirect_uri || '').trim();
     const state = String(req.query.state || '');
@@ -157,16 +258,17 @@ app.get('/authorize', async (req, res) => {
     if (clientId) {
       const [rows] = await pool.query('SELECT * FROM sso_client WHERE client_id = ? AND status = 1 LIMIT 1', [clientId]);
       client = rows[0] || null;
-      if (!client) return res.status(400).send(renderLoginHtml({ error: '未注册或已禁用的 client_id' }));
+      if (!client) return res.status(400).send(renderAuthPage({ error: '未注册或已禁用的 client_id' }));
       if (!isRedirectAllowed(client, redirectUri)) {
-        return res.status(403).send(renderLoginHtml({ clientName: client.name, error: 'redirect_uri 不在白名单中' }));
+        return res.status(403).send(renderAuthPage({ clientName: client.name, error: 'redirect_uri 不在白名单中' }));
       }
     }
     const sess = getSession(req);
     if (sess && client && redirectUri) {
       return issueCodeAndRedirect(res, sess, clientId, redirectUri, state);
     }
-    res.send(renderLoginHtml({ clientName: client ? client.name : '', clientId, redirectUri, state, user: client ? null : sess }));
+    if (sess && !client) return res.redirect('/');
+    res.send(renderAuthPage({ mode, clientName: client ? client.name : '', clientId, redirectUri, state }));
   } catch (e) {
     res.status(500).send('SSO Server Error: ' + e.message);
   }
@@ -174,21 +276,22 @@ app.get('/authorize', async (req, res) => {
 
 app.post('/login', async (req, res) => {
   try {
-    const username = String(req.body.username || '').trim();
+    const account = String(req.body.username || '').trim();
     const password = String(req.body.password || '');
     const clientId = String(req.body.client_id || '').trim();
     const redirectUri = String(req.body.redirect_uri || '').trim();
     const state = String(req.body.state || '');
 
-    const [rows] = await pool.query('SELECT uuid, username, password, realname, nickname, email, avatar, status FROM user_info WHERE username = ? LIMIT 1', [username]);
+    const [rows] = await pool.query(
+      'SELECT uuid, username, password, status FROM user_info WHERE username = ? OR email = ? OR phone = ? LIMIT 1',
+      [account, account, account]
+    );
     const u = rows[0];
     if (!u || u.status !== 0 || (u.password !== md5(password) && u.password !== password)) {
-      return res.status(401).send(renderLoginHtml({ clientId, redirectUri, state, error: '用户名或密码错误' }));
+      return res.status(401).send(renderAuthPage({ mode: 'login', clientId, redirectUri, state, error: '账号或密码错误' }));
     }
     const fullUser = await loadUserByUid(u.uuid);
-    const sid = randId(24);
-    sessions.set(sid, { ...fullUser, exp: Date.now() + 24 * 3600 * 1000 });
-    res.cookie('akioi_sso_sid', sid, { httpOnly: true, sameSite: 'lax', maxAge: 24 * 3600 * 1000 });
+    createSessionCookie(res, fullUser);
 
     if (clientId && redirectUri) {
       const [cRows] = await pool.query('SELECT * FROM sso_client WHERE client_id = ? AND status = 1 LIMIT 1', [clientId]);
@@ -200,6 +303,115 @@ app.post('/login', async (req, res) => {
   } catch (e) {
     res.status(500).send('Login Error: ' + e.message);
   }
+});
+
+app.post('/register', async (req, res) => {
+  try {
+    const username = String(req.body.username || '').trim();
+    const realname = String(req.body.realname || '').trim();
+    const phone = String(req.body.phone || '').trim();
+    const email = String(req.body.email || '').trim() || null;
+    const password = String(req.body.password || '');
+    const password2 = String(req.body.password2 || '');
+    const clientId = String(req.body.client_id || '').trim();
+    const redirectUri = String(req.body.redirect_uri || '').trim();
+    const state = String(req.body.state || '');
+
+    const fail = (error) => res.status(400).send(renderAuthPage({ mode: 'register', clientId, redirectUri, state, error }));
+    if (username.length < 3 || username.length > 20) return fail('用户名长度需在 3~20 位之间');
+    if (!realname) return fail('请填写真实姓名');
+    if (!/^1\d{10}$/.test(phone)) return fail('请输入有效的 11 位手机号');
+    if (password.length < 6) return fail('密码长度不能少于 6 位');
+    if (password !== password2) return fail('两次输入的密码不一致');
+
+    const [exist] = await pool.query('SELECT uuid FROM user_info WHERE username = ? LIMIT 1', [username]);
+    if (exist.length) return fail('该用户名已被注册');
+
+    const uuid = randId(16);
+    await pool.query(
+      'INSERT INTO user_info (uuid, username, password, realname, phone, email, status) VALUES (?, ?, ?, ?, ?, ?, 0)',
+      [uuid, username, md5(password), realname, phone, email]
+    );
+    await pool.query('INSERT IGNORE INTO user_role (uid, role_id) VALUES (?, 1002)', [uuid]);
+    const fullUser = await loadUserByUid(uuid);
+    createSessionCookie(res, fullUser);
+
+    if (clientId && redirectUri) {
+      const [cRows] = await pool.query('SELECT * FROM sso_client WHERE client_id = ? AND status = 1 LIMIT 1', [clientId]);
+      if (cRows[0] && isRedirectAllowed(cRows[0], redirectUri)) {
+        return issueCodeAndRedirect(res, fullUser, clientId, redirectUri, state);
+      }
+    }
+    res.redirect('/?msg=' + encodeURIComponent('注册成功，已自动登录 Akioi 账号中心'));
+  } catch (e) {
+    res.status(500).send('Register Error: ' + e.message);
+  }
+});
+
+app.post('/change-password', async (req, res) => {
+  const sess = getSession(req);
+  if (!sess) return res.redirect('/');
+  const oldPwd = String(req.body.oldPassword || '');
+  const newPwd = String(req.body.newPassword || '');
+  if (newPwd.length < 6) return res.redirect('/?error=' + encodeURIComponent('新密码不能少于 6 位'));
+  const [rows] = await pool.query('SELECT password FROM user_info WHERE uuid = ? LIMIT 1', [sess.uuid]);
+  if (!rows[0] || (rows[0].password !== md5(oldPwd) && rows[0].password !== oldPwd)) {
+    return res.redirect('/?error=' + encodeURIComponent('当前密码错误'));
+  }
+  await pool.query('UPDATE user_info SET password = ? WHERE uuid = ?', [md5(newPwd), sess.uuid]);
+  res.redirect('/?msg=' + encodeURIComponent('密码修改成功'));
+});
+
+app.get('/admin', async (req, res) => {
+  const sess = getSession(req);
+  if (!sess || !(sess.roles || []).includes('root')) return res.status(403).send('仅超级管理员可访问 SSO 应用管理');
+  const [clients] = await pool.query('SELECT * FROM sso_client ORDER BY gmt_create DESC');
+  const rowsHtml = clients.map(c => `<tr>
+    <td><code>${esc(c.client_id)}</code></td><td>${esc(c.name)}</td><td><code>${esc(c.client_secret)}</code></td>
+    <td style="max-width:260px;word-break:break-all">${esc(c.redirect_uris)}</td>
+    <td><form method="POST" action="/admin/delete" style="margin:0"><input type="hidden" name="client_id" value="${esc(c.client_id)}"><button class="btn sm danger" type="submit">删除</button></form></td>
+  </tr>`).join('');
+  res.send(`<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>Akioi SSO 应用管理</title><style>${BASE_CSS}</style></head><body>
+  <div class="card wide">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
+      <h2 style="margin:0">Akioi SSO 应用管理（OAuth2 / OIDC）</h2>
+      <a class="btn sm sec" href="/">返回账号中心</a>
+    </div>
+    <form method="POST" action="/admin/save" style="background:#f8fafc;padding:14px;border-radius:10px;border:1px solid #e2e8f0;margin-bottom:14px">
+      <div class="row2">
+        <div><label>Client ID</label><input name="client_id" placeholder="如 nextcloud" required></div>
+        <div><label>应用名称</label><input name="name" placeholder="如 Akioi 云盘" required></div>
+      </div>
+      <div class="row2">
+        <div><label>Client Secret（留空自动生成）</label><input name="client_secret" placeholder="留空随机生成"></div>
+        <div><label>回调白名单（逗号分隔）</label><input name="redirect_uris" placeholder="https://fastdownload.akioi.top/apps/user_oidc/code" required></div>
+      </div>
+      <button class="btn sm" type="submit">添加 / 更新应用</button>
+    </form>
+    <table><thead><tr><th>Client ID</th><th>应用名称</th><th>Client Secret</th><th>回调白名单</th><th>操作</th></tr></thead><tbody>${rowsHtml}</tbody></table>
+  </div></body></html>`);
+});
+
+app.post('/admin/save', async (req, res) => {
+  const sess = getSession(req);
+  if (!sess || !(sess.roles || []).includes('root')) return res.status(403).send('Forbidden');
+  const clientId = String(req.body.client_id || '').trim();
+  const name = String(req.body.name || '').trim();
+  const secret = String(req.body.client_secret || '').trim() || randId(16);
+  const uris = String(req.body.redirect_uris || '').trim();
+  await pool.query(
+    'INSERT INTO sso_client (client_id, client_secret, name, redirect_uris, auto_approve, status) VALUES (?, ?, ?, ?, 1, 1) ' +
+    'ON DUPLICATE KEY UPDATE name=VALUES(name), client_secret=VALUES(client_secret), redirect_uris=VALUES(redirect_uris), status=1',
+    [clientId, secret, name, uris]
+  );
+  res.redirect('/admin');
+});
+
+app.post('/admin/delete', async (req, res) => {
+  const sess = getSession(req);
+  if (!sess || !(sess.roles || []).includes('root')) return res.status(403).send('Forbidden');
+  await pool.query('DELETE FROM sso_client WHERE client_id = ?', [String(req.body.client_id || '')]);
+  res.redirect('/admin');
 });
 
 app.post('/token', async (req, res) => {
@@ -245,6 +457,7 @@ app.get('/userinfo', async (req, res) => {
       name: u.realname || u.username,
       nickname: u.nickname || '',
       email: u.email || '',
+      phone: u.phone || '',
       picture: u.avatar || '',
       roles: u.roles || []
     });
@@ -257,8 +470,7 @@ app.get('/logout', (req, res) => {
   const sid = req.cookies && req.cookies.akioi_sso_sid;
   if (sid) sessions.delete(sid);
   res.clearCookie('akioi_sso_sid');
-  const next = req.query.redirect_uri || '/';
-  res.redirect(next);
+  res.redirect(req.query.redirect_uri || '/');
 });
 
 if (SSL_CERT && SSL_KEY && fs.existsSync(SSL_CERT) && fs.existsSync(SSL_KEY)) {
